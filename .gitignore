@@ -1,20 +1,32 @@
-# Build outputs
+# Build directories
 build/
 CM4/build/
 CM7/build/
-*.elf
-*.bin
-*.hex
-*.map
-*.o
-*.d
-*.su
-*.cyclo
-*.list
-compile_commands.json
+dist/
+cmake-build-*/
+build.log
 
-# IDE / Editor
+# IDE & OS metadata
 .vscode/
-.cache/
+.idea/
 .DS_Store
 Thumbs.db
+
+# Keil MDK-ARM build outputs
+MDK-ARM/PCAN_STM32H745I_CM4/
+MDK-ARM/PCAN_STM32H745I_CM7/
+MDK-ARM/PCAN_STM32H745I_CM7_OptionA/
+MDK-ARM/PCAN_STM32H745I_CM7_OptionB/
+MDK-ARM/DebugConfig/
+MDK-ARM/Listings/
+MDK-ARM/Objects/
+MDK-ARM/RTE/
+*.uvguix.*
+*.scvd
+*.dbgconf
+*.axf
+*.crf
+*.dep
+*.htm
+*.lnp
+*.lst

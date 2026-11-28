@@ -51,6 +51,15 @@ Flash **both** cores:
 - **CM7:** `CM7/build/<preset>/PCAN_STM32H745I_CM7.bin` -> `0x08000000`
 - **CM4:** `CM4/build/Release/PCAN_STM32H745I_CM4.bin` -> `0x08100000`
 
+### Building & Flashing with Keil MDK-ARM (uVision 5 / Arm Compiler 6)
+
+1. Open [`MDK-ARM/PCAN_STM32H745I.uvprojx`](MDK-ARM/PCAN_STM32H745I.uvprojx) in Keil uVision 5 (uses **Arm Compiler 6**, C11/GNU11).
+2. Select and build (`F7`) **two targets** (`F8` or **Download** via ST-LINK SWD for each):
+   - **`PCAN_STM32H745I_CM4`** — CM4 dual-core HSEM companion (`0x08100000`, `stm32h745xx_flash_CM4.sct`)
+   - **`PCAN_STM32H745I_CM7_OptionA`** — Option A standalone UDS/ISO-TP ECU on `FDCAN1` (`0x08000000`), **or**
+   - **`PCAN_STM32H745I_CM7_OptionB`** — Option B single-board PCAN (`FDCAN1`) + UDS/ISO-TP ECU (`FDCAN2`) (`0x08000000`)
+3. [`MDK-ARM/stm32h745xx_flash_CM7.sct`](MDK-ARM/stm32h745xx_flash_CM7.sct) places `.ram_d1_bss` (`rx_buffer = 8192 B` + `64 KB` virtual slot) in `RW_RAM_D1` (`0x24000000 UNINIT`, AXI-SRAM D1) so `128 KB` DTCMRAM stays spacious.
+
 ---
 
 ## EcuBus + PCAN Verification Matrix
