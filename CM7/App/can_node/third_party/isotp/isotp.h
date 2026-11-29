@@ -1,343 +1,148 @@
-/* SPDX-License-Identifier: MIT */
-/**
- * @file
- * ISO 15765-2:2016 (ISO-TP, DoCAN transport layer) for one connection on classical CAN and
- * CAN FD: messages of 1 to UINT32_MAX bytes cut into frames of TX_DL (8..64) bytes and put
- * together again, with flow control and the protocol's timers. Pure logic with time passed in:
- * no operating system, no clock of its own, no allocation; frames leave through a callback, and
- * the caller reports frames received and frames confirmed sent.
+/*
+ * isotp.h - ISO 15765-2:2016 (ISO-TP) transport layer for classic CAN and CAN FD.
  *
- * WHAT IT IS. One isotp_t is one connection between two nodes: frames it sends carry
- * config.tx_id, frames it accepts carry config.rx_id (on the node 0x7E8 and 0x7E0). It is a
- * sender and a receiver at the same time, and the two are independent, as in the standard: a
- * message can be received while one is being sent. Normal addressing (the whole first byte of
- * every frame is protocol control information, the N_PCI), physical addressing, classical CAN
- * (CAN_DL 8) and CAN FD (TX_DL 8, 12, 16, 20, 24, 32, 48, 64), and 32-bit FF_DL escape
- * sequences (> 4095 bytes).
+ * - Normal, extended (N_TA), and mixed (N_AE) addressing, full duplex:
+ *   a link can send and receive a message at the same time.
+ * - No dynamic memory, no global state, no OS dependency. The caller owns
+ *   the buffers and supplies the time in microseconds.
+ * - Messages up to ISOTP_MAX_LEN (2^31 - 1 bytes via 32-bit FF_DL escape).
+ * - Classic CAN (8-byte frames) and CAN FD (up to 64-byte frames) per
+ *   ISO 15765-2:2016: TX_DL is configured per link, RX_DL is taken from each
+ *   received first frame, so a link receives classic and FD peers alike.
+ * - Supports block size, STmin (ms and 100 us ranges), FC.WAIT, FC.OVFLW,
+ *   reserved FS abort, N_Bs / N_Cr timeouts, SN checking, and frame padding.
  *
- * NOT IN THIS MODULE. Extended and mixed addressing (an address byte before the N_PCI),
- * functional addressing (one request to many receivers, single frames only), and unpadded
- * classical CAN transmission (every classical frame sent is padded to 8 bytes with ISOTP_PADDING;
- * CAN FD SF > 7 and the last CF are padded to the smallest valid discrete CAN_DL per Clause
- * 10.4.2.3).
+ * Integration:
+ *   1. isotp_init() once.
+ *   2. Call isotp_on_frame() for every received CAN frame whose ID equals
+ *      cfg.rx_id (from the RX interrupt or a queue).
+ *   3. Call isotp_poll() periodically (e.g. every 1 ms, or when a TX mailbox
+ *      frees up): it sends due consecutive frames and checks timeouts.
+ *   4. isotp_send() starts a transmission; isotp_rx_take() collects a
+ *      completed reception.
  *
- * FRAMES (ISO 15765-2:2016 Table 9, normal addressing; "d" is message data, "p" the padding
- * byte ISOTP_PADDING, 0xCC):
- *
- *   SingleFrame  SF (CAN_DL <= 8)    byte 0: 0x0L (L = 1..7), bytes 1..7: d or p
- *   SingleFrame  SF (CAN_DL > 8)     byte 0: 0x00, byte 1: SF_DL (8..62), bytes 2..CAN_DL-1: d/p
- *   FirstFrame   FF (FF_DL <= 4095)  byte 0: 0x1H, byte 1: LL, bytes 2..TX_DL-1: d
- *   FirstFrame   FF (FF_DL > 4095)   byte 0: 0x10, byte 1: 0x00, bytes 2..5: FF_DL (BE32),
- *                                    bytes 6..TX_DL-1: d
- *   ConsecutiveFrame CF              byte 0: 0x2N (N = SN 0..15), bytes 1..TX_DL-1: d or p
- *   FlowControl  FC                  byte 0: 0x3S (S = FS 0..2), byte 1: BS, byte 2: STmin,
- *                                    bytes 3..7: p
- *
- *   Note (Table 12 & Table 13): SF_DL 1..7 always uses the 1-byte PCI with CAN_DL = 8 even when
- *   CAN FD is enabled; SF_DL >= 8 uses the 2-byte escape PCI padded to the smallest valid CAN FD
- *   length {12, 16, 20, 24, 32, 48, 64} covering (2 + SF_DL). Table 14 sets FF_DLmin to 8 when
- *   CAN_DL = 8 and (RX_DL - 1) / (TX_DL - 1) when CAN_DL > 8.
- *
- * RECEIVED FRAMES ARE CHECKED before they are acted on, and a frame that fails a check is
- * ignored: it changes nothing but a counter of isotp_stats_t.ignored (isotp_ignored_t says
- * which; the call still acts on the timers of its time):
- *   - not for this connection: invalid CAN/CAN FD frame, another identifier or format, a remote
- *     frame, or a CAN FD frame on a classical-CAN instance;
- *   - shorter (or mismatched CAN FD length) than its N_PCI needs;
- *   - a length the protocol does not allow (Table 12, Table 13, Table 14, escape FF <= 4095);
- *   - a reserved N_PCI type (0x4..0xF);
- *   - a CF that no reception expects now, an FC that no transmission waits for.
+ * Not thread-safe: call all functions from one context, or guard the link.
  */
-#ifndef FCN_ISOTP_H
-#define FCN_ISOTP_H
+#ifndef ISOTP_H
+#define ISOTP_H
 
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "can/can_frame.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
 
-/** Longest message using the 12-bit FirstFrame length field. */
-#define ISOTP_FF_DL_12BIT_MAX 4095U
+#define ISOTP_MAX_LEN_12BIT 4095u
+#define ISOTP_MAX_LEN       0x7FFFFFFFu /* 32-bit FF_DL escape; fits non-negative int32_t */
+#define ISOTP_NO_PADDING    (-1)
 
-/** Maximum message length supported by the 32-bit escape FirstFrame (UINT32_MAX). */
-#define ISOTP_MAX_LENGTH UINT32_MAX
+/* Largest CAN frame this build handles: 64 for CAN FD, or define it as 8
+ * for a classic-CAN-only build (smaller stack frames, FD frames ignored). */
+#ifndef ISOTP_MAX_DL
+#define ISOTP_MAX_DL 64
+#endif
 
-/** Classical CAN (CAN_DL = 8) payload capacities per frame type (normal addressing). */
-#define ISOTP_SF_DATA 7U
-#define ISOTP_FF_DATA 6U
-#define ISOTP_CF_DATA 7U
-
-/** CAN FD (64-byte) maximum SingleFrame and 12-bit FirstFrame payload capacities. */
-#define ISOTP_FD_MAX_SF_DATA (CAN_FD_MAX_DL - 2U)
-#define ISOTP_FD_MAX_FF_DATA (CAN_FD_MAX_DL - 2U)
-
-/** The byte that fills unused trailing bytes up to the target CAN_DL. */
-#define ISOTP_PADDING 0xCCU
-
-/** The standard's value of the timeouts N_As, N_Ar, N_Bs and N_Cr: 1000 ms. */
-#define ISOTP_TIMEOUT_US 1000000U
-
-/** The STmin a sender uses instead of a reserved value: 0x7F, 127 ms. */
-#define ISOTP_STMIN_RESERVED_US 127000U
-
-/** Frames handed out and not yet confirmed, at most. */
-#define ISOTP_PIPELINE_DEPTH 4U
-
-/** Returned by isotp_next_deadline() when nothing is timed. */
-#define ISOTP_NO_DEADLINE UINT64_MAX
-
-/** The outcome of a transmission or a reception: the standard's N_Result. */
+/* ISO 15765-2:2016 addressing formats. */
 typedef enum {
-    ISOTP_RESULT_OK = 0,       /**< N_OK: the message went through */
-    ISOTP_RESULT_TIMEOUT_A,    /**< N_TIMEOUT_A: N_As (sender) or N_Ar (receiver) ran out */
-    ISOTP_RESULT_TIMEOUT_BS,   /**< N_TIMEOUT_Bs: sender, no FC in time */
-    ISOTP_RESULT_TIMEOUT_CR,   /**< N_TIMEOUT_Cr: receiver, no CF in time */
-    ISOTP_RESULT_WRONG_SN,     /**< N_WRONG_SN: receiver, a CF with an unexpected SN */
-    ISOTP_RESULT_INVALID_FS,   /**< N_INVALID_FS: sender, an FC with a reserved FS */
-    ISOTP_RESULT_UNEXP_PDU,    /**< N_UNEXP_PDU: receiver, an SF or FF during a reception */
-    ISOTP_RESULT_WFT_OVRN,     /**< N_WFT_OVRN: receiver, N_WFTmax WAITs were not enough;
-                                    sender, more than tx_wft_max WAITs (an extension) */
-    ISOTP_RESULT_BUFFER_OVFLW, /**< N_BUFFER_OVFLW: sender, the receiver answered OVFLW */
-    ISOTP_RESULT_ERROR,        /**< N_ERROR: the send_frame callback refused a frame */
-    ISOTP_RESULTS              /**< the number of results, not a result */
-} isotp_result_t;
+    ISOTP_ADDR_NORMAL = 0,   /* 11-bit or 29-bit normal / normal-fixed (no prefix byte) */
+    ISOTP_ADDR_EXTENDED = 1, /* byte 0 = N_TA (target address), N_PCI starts at byte 1 */
+    ISOTP_ADDR_MIXED = 2,    /* byte 0 = N_AE (address extension), N_PCI starts at byte 1 */
+} isotp_addr_mode_t;
 
-/** Kinds of frame, for the counters of frames in and out. */
-typedef enum {
-    ISOTP_FRAME_SF = 0,
-    ISOTP_FRAME_FF, /**< escape FFs included */
-    ISOTP_FRAME_CF,
-    ISOTP_FRAME_FC_CTS,
-    ISOTP_FRAME_FC_WAIT,
-    ISOTP_FRAME_FC_OVFLW,
-    ISOTP_FRAME_FC_RESERVED, /**< an FC with a reserved FS: received only, never sent */
-    ISOTP_FRAME_KINDS        /**< the number of kinds, not a kind */
-} isotp_frame_kind_t;
+/* Return 0 if the frame was queued, non-zero if the TX mailbox is full; the
+ * link will retry on the next isotp_poll(). len is 1..8 on classic CAN; with
+ * tx_dl > 8 it may also be 12, 16, 20, 24, 32, 48 or 64, which the driver
+ * must send as a CAN FD frame (with bit-rate switching if desired). */
+typedef int (*isotp_send_fn)(void *user, uint32_t can_id, const uint8_t *data, uint8_t len);
 
-/** Why a received frame was ignored. */
 typedef enum {
-    ISOTP_IGNORED_FOREIGN = 0,   /**< invalid frame, wrong id/format/mode, or remote frame */
-    ISOTP_IGNORED_SHORT,         /**< frame length below or mismatched for what the N_PCI needs */
-    ISOTP_IGNORED_LENGTH,        /**< invalid SF_DL/CAN_DL pair (Table 12/13) or FF_DL (Table 14) */
-    ISOTP_IGNORED_RESERVED_TYPE, /**< N_PCI type 0x4..0xF */
-    ISOTP_IGNORED_UNEXPECTED_CF, /**< a CF no reception expects now */
-    ISOTP_IGNORED_UNEXPECTED_FC, /**< an FC no transmission waits for */
-    ISOTP_IGNORED_REASONS        /**< the number of reasons, not a reason */
-} isotp_ignored_t;
-
-/** What isotp_send() answers. */
-typedef enum {
-    ISOTP_OK = 0, /**< the message was taken; its confirmation follows through `confirm` */
-    ISOTP_E_ARG,  /**< a NULL pointer, length 0, or an uninitialised instance */
-    ISOTP_E_BUSY  /**< a transmission is in progress, or the call came from a callback */
+    ISOTP_IDLE = 0,
+    ISOTP_BUSY,
+    ISOTP_DONE,
+    ISOTP_ERR_TIMEOUT_BS,  /* sender: no flow control within N_Bs */
+    ISOTP_ERR_TIMEOUT_CR,  /* receiver: no consecutive frame within N_Cr */
+    ISOTP_ERR_WRONG_SN,    /* receiver: consecutive frame out of sequence */
+    ISOTP_ERR_OVERFLOW,    /* receiver buffer too small / peer reported overflow */
+    ISOTP_ERR_WFT_OVRN,    /* sender: too many FC.WAIT in a row */
+    ISOTP_ERR_INVALID_FS,  /* sender: flow control with reserved FS (3..15) */
+    ISOTP_ERR_INVALID,     /* bad arguments */
 } isotp_status_t;
 
-/**
- * The parameters of a connection. isotp_init() refuses a configuration with a value outside the
- * ranges given here.
- */
 typedef struct {
-    uint32_t tx_id;   /**< identifier of the frames sent: 0..0x7FF, or 0..0x1FFFFFFF if extended */
-    uint32_t rx_id;   /**< identifier of the frames accepted; same range, not tx_id */
-    uint32_t n_as_us; /**< N_As, 1..UINT32_MAX us; the standard: ISOTP_TIMEOUT_US */
-    uint32_t n_ar_us; /**< N_Ar, 1..UINT32_MAX us; the standard: ISOTP_TIMEOUT_US */
-    uint32_t n_bs_us; /**< N_Bs, 1..UINT32_MAX us; the standard: ISOTP_TIMEOUT_US */
-    uint32_t n_cr_us; /**< N_Cr, 1..UINT32_MAX us; the standard: ISOTP_TIMEOUT_US */
-    /** N_Br: the longest the receiver waits for a kept buffer before it sends an FC WAIT, and
-     *  the time between WAITs, 0..UINT32_MAX us. 0: no wait. */
-    uint32_t n_br_us;
-    /** N_Cs performance target, any value: CFs handed out later are counted. */
-    uint32_t n_cs_us;
-    bool extended_ids; /**< both identifiers have 29 bits (CAN_FLAG_EXT) */
-    bool can_fd;       /**< true: use CAN FD frames (CAN_FLAG_FD); false: classical CAN */
-    bool can_fd_brs;   /**< true: set CAN_FLAG_BRS on transmitted frames (requires can_fd) */
-    uint8_t tx_dl; /**< TX_DL: 0 defaults (8 classical / 64 FD); else 8 or {12,16,20,24,32,48,64} */
-    uint8_t rx_bs; /**< BS of this receiver's FC CTS, 0..255 (0: one block) */
-    uint8_t rx_stmin;   /**< STmin of this receiver's FC CTS: 0x00..0x7F or 0xF1..0xF9 */
-    uint8_t rx_wft_max; /**< N_WFTmax: FC WAITs this receiver sends in a row, 0..255 */
-    uint8_t tx_wft_max; /**< FC WAITs this sender accepts in a row, 0..255 */
+    uint32_t tx_id;          /* identifier this node transmits on */
+    uint32_t rx_id;          /* identifier this node listens to (informational) */
+    isotp_send_fn send;
+    void *user;
+
+    uint8_t *rx_buf;         /* reassembly buffer */
+    uint32_t rx_cap;
+
+    uint8_t block_size;      /* BS we ask the peer for (0 = no limit) */
+    uint8_t st_min;          /* STmin we ask the peer for, raw ISO encoding */
+    uint8_t tx_dl;           /* TX_DL: 8 (classic, also when 0) or 12..64 (CAN FD) */
+    int16_t padding;         /* fill byte for frames up to 8 bytes, or ISOTP_NO_PADDING;
+                              * FD frames over 8 bytes are always padded (0xCC if none) */
+    uint16_t n_bs_ms;        /* sender timeout waiting for FC (default 1000) */
+    uint16_t n_cr_ms;        /* receiver timeout waiting for CF (default 1000) */
+    uint8_t wft_max;         /* max consecutive FC.WAIT accepted (default 8) */
+    isotp_addr_mode_t addr_mode; /* normal, extended (N_TA), or mixed (N_AE) */
+    uint8_t tx_addr;         /* byte 0 N_TA/N_AE placed on every TX frame when addr_mode != NORMAL */
+    uint8_t rx_addr;         /* byte 0 N_TA/N_AE expected on every RX frame when addr_mode != NORMAL */
 } isotp_config_t;
 
-/** Hands a frame to the bus. Returns true if the transmit path took it (a confirmation will
- *  follow), false if not: the transmission or reception it belongs to then ends at once with
- *  ISOTP_RESULT_ERROR (an OVFLW is simply not sent). `frame` is valid during the call only. */
-typedef bool (*isotp_send_frame_fn)(void *context, const can_frame_t *frame);
-
-/** N_USData_FF.indication: an FF that fits started a reception of `length` bytes. */
-typedef void (*isotp_ff_indication_fn)(void *context, uint32_t length);
-
-/**
- * N_USData.indication: a reception ended. With ISOTP_RESULT_OK, `data` points to the message of
- * `length` bytes in the receive buffer; return true to keep the buffer until isotp_rx_release(),
- * false to give it back when the callback returns. With any other result `data` is NULL and
- * `length` is the FF_DL of the message that was lost.
- */
-typedef bool (*isotp_indication_fn)(void *context, isotp_result_t result, const uint8_t *data,
-                                    uint32_t length);
-
-/** N_USData.confirm: the transmission that isotp_send() started ended with `result`. */
-typedef void (*isotp_confirm_fn)(void *context, isotp_result_t result);
-
-/** The callbacks of an instance. send_frame and indication are required. */
 typedef struct {
-    isotp_send_frame_fn send_frame;
-    isotp_ff_indication_fn ff_indication; /**< may be NULL */
-    isotp_indication_fn indication;
-    isotp_confirm_fn confirm; /**< may be NULL */
-    void *context;            /**< passed to every callback as it is */
-} isotp_callbacks_t;
+    isotp_config_t cfg;
 
-/** The counters of an instance. Arrays are indexed by the enums above. */
-typedef struct {
-    uint32_t tx_requests;                    /**< messages isotp_send() took */
-    uint32_t tx_results[ISOTP_RESULTS];      /**< confirmations given, by result */
-    uint32_t ff_indications;                 /**< N_USData_FF.indication given */
-    uint32_t rx_results[ISOTP_RESULTS];      /**< indications given, by result; [OK]: messages */
-    uint32_t frames_out[ISOTP_FRAME_KINDS];  /**< frames the send_frame callback took */
-    uint32_t frames_in[ISOTP_FRAME_KINDS];   /**< frames received and processed */
-    uint32_t ignored[ISOTP_IGNORED_REASONS]; /**< frames received and ignored, by reason */
-    uint32_t rx_overflow;    /**< FFs that did not fit the receive buffer: answered OVFLW */
-    uint32_t rx_sf_too_long; /**< SFs longer than the receive buffer: dropped */
-    uint32_t rx_sf_busy;     /**< SFs that came while the buffer was kept: dropped */
-    /** OVFLW answers not sent: a new SF or FF came while one was due, or send_frame refused it */
-    uint32_t fc_dropped;
-    uint32_t stmin_reserved;    /**< FC CTS with a reserved STmin: 127 ms used */
-    uint32_t send_refused;      /**< frames the send_frame callback refused */
-    uint32_t confirmed;         /**< confirmations that matched a frame handed out */
-    uint32_t confirm_unmatched; /**< isotp_on_tx_done() with no frame handed out */
-    uint32_t unconfirmed;       /**< frames given up: their N_As or N_Ar ran out first */
-    /** frames taken as sent because the peer's answer came before their confirmation */
-    uint32_t proven;
-    uint32_t outstanding;     /**< frames handed out and not yet confirmed or given up, now */
-    uint32_t reentry_refused; /**< calls refused because they came from a callback */
-    uint32_t n_br_late;       /**< FCs handed out more than n_br_us after what called for them */
-    uint32_t n_cs_late;       /**< CFs handed out more than n_cs_us after their reference */
-    uint32_t n_br_max_us;     /**< the longest N_Br measured, saturating */
-    uint32_t n_cs_max_us;     /**< the longest N_Cs measured, saturating */
-} isotp_stats_t;
+    /* transmitter */
+    const uint8_t *tx_data;
+    uint32_t tx_len, tx_off;
+    uint8_t tx_state, tx_sn, tx_bs, tx_bs_left, tx_wft, tx_sent_cf;
+    uint32_t tx_st_us;       /* peer-requested separation time */
+    uint32_t tx_due_us;      /* earliest time for next CF */
+    uint32_t tx_last_cf_us;  /* when the previous CF was queued */
+    uint32_t tx_deadline_us; /* N_Bs */
+    isotp_status_t tx_status;
 
-/* Private to isotp.c; in the header only so that an instance can be allocated statically. */
-typedef enum {
-    ISOTP_TX_IDLE = 0,
-    ISOTP_TX_DUE,     /* the frame `frame` is to be handed out (waits for room in the pipeline) */
-    ISOTP_TX_SENT,    /* handed out; its confirmation (`awaited`) is awaited, N_As runs */
-    ISOTP_TX_WAIT_FC, /* waiting for an FC; N_Bs runs out at `timer_us` */
-    ISOTP_TX_STMIN    /* the next CF is due at `timer_us` */
-} isotp_tx_state_t;
+    /* receiver */
+    uint32_t rx_len, rx_off;
+    uint8_t rx_state, rx_sn, rx_bs_count;
+    uint8_t rx_dl;           /* RX_DL learned from the first frame */
+    uint8_t rx_fc_pending;   /* FC that could not be sent yet: 0 none, else FS+1 */
+    uint32_t rx_deadline_us; /* N_Cr */
+    isotp_status_t rx_status;
+} isotp_link_t;
 
-typedef enum {
-    ISOTP_RX_IDLE = 0,
-    ISOTP_RX_FC_DUE,      /* the FC `fc` is to be handed out (waits for room in the pipeline) */
-    ISOTP_RX_FC_SENT,     /* the FC CTS or WAIT is out; its confirmation is awaited, N_Ar runs */
-    ISOTP_RX_WAIT_BUFFER, /* the buffer is kept; the next FC is due at `timer_us` */
-    ISOTP_RX_CF           /* taking CFs; N_Cr runs out at `timer_us` */
-} isotp_rx_state_t;
+void isotp_init(isotp_link_t *l, const isotp_config_t *cfg);
 
-/* A frame handed out and not confirmed: the oldest is handouts[0]. */
-typedef struct {
-    uint64_t deadline_us; /* its N_As or N_Ar runs out: it is given up */
-    uint32_t serial;      /* which hand-out it was */
-    bool rx_side;         /* an FC of the receiver; otherwise a frame of the sender */
-} isotp_handout_t;
+/* Starts sending len bytes. data must stay valid until the status is no
+ * longer ISOTP_BUSY. Returns ISOTP_BUSY, ISOTP_DONE (single frame sent),
+ * or an error (ISOTP_ERR_INVALID also for an unsupported cfg.tx_dl). */
+isotp_status_t isotp_send(isotp_link_t *l, const uint8_t *data, uint32_t len, uint32_t now_us);
 
-typedef struct {
-    const uint8_t *data; /* the message, as given to isotp_send() */
-    uint64_t timer_us;   /* WAIT_FC: N_Bs runs out; STMIN: the next CF is due */
-    uint64_t since_us;   /* the reference of N_Cs for the next CF */
-    uint64_t cf_done_us; /* confirmation of the previous CF, for STmin across a block */
-    uint32_t awaited;    /* SENT: the serial of the frame handed out */
-    uint32_t stmin_us;   /* STmin of the current block */
-    uint32_t length;     /* of the message */
-    uint32_t offset;     /* bytes handed out so far */
-    isotp_tx_state_t state;
-    isotp_frame_kind_t frame; /* DUE, SENT: SF, FF or CF */
-    uint8_t sn;               /* SN of the next CF */
-    uint8_t bs;               /* BS of the current block */
-    uint8_t block_count;      /* CFs handed out in the current block */
-    uint8_t wft_count;        /* FC WAITs in a row */
-    bool cf_proven;           /* the previous CF was proven by an FC, not confirmed */
-    bool sent_cf;             /* at least one CF has been handed out for this message */
-} isotp_tx_t;
+void isotp_on_frame(isotp_link_t *l, const uint8_t *data, uint8_t len, uint32_t now_us);
+void isotp_poll(isotp_link_t *l, uint32_t now_us);
 
-typedef struct {
-    uint64_t timer_us; /* RX_CF: N_Cr runs out; WAIT_BUFFER: the next FC is due */
-    uint64_t since_us; /* the reference of N_Br for the next FC */
-    uint32_t awaited;  /* FC_SENT: the serial of the FC handed out */
-    uint32_t length;   /* FF_DL of the message being received */
-    uint32_t offset;   /* bytes stored */
-    isotp_rx_state_t state;
-    isotp_frame_kind_t fc;               /* FC_DUE, FC_SENT: FC_CTS, FC_WAIT or FC_OVFLW */
-    uint8_t rx_dl;                       /* RX_DL established by the FirstFrame (8..64) */
-    uint8_t stash_len;                   /* data bytes carried in the FirstFrame */
-    uint8_t sn;                          /* SN expected next */
-    uint8_t block_count;                 /* CFs taken in the current block */
-    uint8_t wft_count;                   /* FC WAITs handed out for this message */
-    bool held;                           /* the upper layer keeps the buffer */
-    uint8_t stash[ISOTP_FD_MAX_FF_DATA]; /* FF payload while the buffer is kept */
-} isotp_rx_t;
+isotp_status_t isotp_tx_status(const isotp_link_t *l);
+isotp_status_t isotp_rx_status(const isotp_link_t *l);
 
-typedef struct {
-    isotp_config_t config;
-    isotp_callbacks_t callbacks;
-    uint8_t *buffer;
-    isotp_tx_t tx;
-    isotp_rx_t rx;
-    isotp_handout_t handouts[ISOTP_PIPELINE_DEPTH];
-    isotp_stats_t stats;
-    uint32_t serial;      /* serial of the next hand-out */
-    uint32_t buffer_size; /* usable bytes of the receive buffer */
-    uint8_t handout_count;
-    bool ready;       /* initialised */
-    bool in_callback; /* a callback is running */
-} isotp_t;
+/* If a message has been received, returns its length and re-arms the
+ * receiver; the data is in cfg.rx_buf. Returns -1 if nothing is ready.
+ * Any receive error is reported once through rx_status and cleared here. */
+int32_t isotp_rx_take(isotp_link_t *l);
 
-/**
- * Prepare `tp` for a connection: copies `config` and `callbacks`, and keeps `rx_buffer` of
- * `rx_size` bytes to receive messages. Nothing is in progress, the buffer is free and every
- * counter is 0.
- */
-bool isotp_init(isotp_t *tp, const isotp_config_t *config, const isotp_callbacks_t *callbacks,
-                uint8_t *rx_buffer, uint32_t rx_size);
+/* Smallest valid CAN / CAN FD data length >= n (n <= 64): 0..8, 12, 16,
+ * 20, 24, 32, 48, 64. */
+uint8_t isotp_can_dl(uint8_t n);
 
-/** N_USData.request: send `length` bytes at `data` at time `now_us`. */
-isotp_status_t isotp_send(isotp_t *tp, const uint8_t *data, uint32_t length, uint64_t now_us);
+/* STmin raw byte -> microseconds. Reserved values map to 127 ms as the
+ * standard requires. */
+uint32_t isotp_stmin_to_us(uint8_t raw);
 
-/** A frame arrived at time `now_us`: process it. */
-bool isotp_on_frame(isotp_t *tp, const can_frame_t *frame, uint64_t now_us);
+const char *isotp_status_str(isotp_status_t s);
 
-/** The oldest frame handed out and not yet confirmed has been sent at `now_us`. */
-bool isotp_on_tx_done(isotp_t *tp, uint64_t now_us);
+#ifdef __cplusplus
+}
+#endif
 
-/** Act on the timers that have run out by `now_us` and hand out frames that are due. */
-void isotp_poll(isotp_t *tp, uint64_t now_us);
-
-/** Give back the receive buffer that `indication` kept. */
-bool isotp_rx_release(isotp_t *tp, uint64_t now_us);
-
-/** The earliest time at which isotp_poll() has something to do, or ISOTP_NO_DEADLINE. */
-uint64_t isotp_next_deadline(const isotp_t *tp);
-
-/** True while a transmission is in progress (isotp_send() would answer ISOTP_E_BUSY). */
-bool isotp_tx_busy(const isotp_t *tp);
-
-/** True while a reception is in progress. */
-bool isotp_rx_busy(const isotp_t *tp);
-
-/** True while `indication` keeps the receive buffer. */
-bool isotp_rx_held(const isotp_t *tp);
-
-/** The counters, live: valid until the next call on `tp`. NULL if `tp` is NULL. */
-const isotp_stats_t *isotp_stats(const isotp_t *tp);
-
-/** The separation time an STmin byte asks for, in microseconds. */
-uint32_t isotp_stmin_us(uint8_t stmin);
-
-/** True if `stmin` is not a reserved value (0x00..0x7F, 0xF1..0xF9). Any context. */
-bool isotp_stmin_valid(uint8_t stmin);
-
-/** Names for logs and statistics. Any context. */
-const char *isotp_result_name(isotp_result_t result);
-const char *isotp_frame_kind_name(isotp_frame_kind_t kind);
-const char *isotp_ignored_name(isotp_ignored_t reason);
-
-#endif /* FCN_ISOTP_H */
+#endif /* ISOTP_H */

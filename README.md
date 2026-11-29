@@ -1,6 +1,6 @@
 # stm32h745i-disco-xcan-fd (`can-node-uds-isotp` branch)
 
-Production port of [`leoembeddeder/can-node`](https://github.com/leoembeddeder/can-node) (**ISO 15765-2:2016** CAN-FD ISO-TP + **ISO 14229-1:2020** UDS server) onto **STM32H745I-DISCO** (`CM7 @ 400 MHz` + `CM4` HSEM companion) for hardware verification with **EcuBus + PCAN**.
+Production port of [`leoembeddeder/cantp-lite`](https://github.com/leoembeddeder/cantp-lite) (**ISO 15765-2:2016** CAN-FD ISO-TP) + [`leoembeddeder/can-node`](https://github.com/leoembeddeder/can-node) (**ISO 14229-1:2020** UDS server) onto **STM32H745I-DISCO** (`CM7 @ 400 MHz` + `CM4` HSEM companion) for hardware verification with **EcuBus + PCAN**.
 
 ---
 
@@ -8,10 +8,10 @@ Production port of [`leoembeddeder/can-node`](https://github.com/leoembeddeder/c
 
 | Subsystem | Implementation | Purpose |
 |---|---|---|
-| **ISO-TP (`lib/isotp`)** | Vendored from `can-node` (merged PR `#2`, `73f0380` / `6601829`) | Full CAN-FD (`CAN_DL = 8..64`), Table 12/13 SF escape PCI (`1..62 B`), Table 14 12-bit & 32-bit escape `FF_DL` (`> 4095 B`), `TX_DL - 1` CF chunking, microsecond `STmin` (`0xF1..0xF9` = `100..900 µs`), `N_As`/`N_Ar`/`N_Bs`/`N_Cr` |
+| **ISO-TP (`cantp-lite`)** | Vendored verbatim from `leoembeddeder/cantp-lite` (`1845c72` / PR `#1`) | Full-duplex CAN & CAN-FD (`CAN_DL = 8..64`), Table 12/13 SF escape PCI (`1..62 B`), Table 14 12-bit & 32-bit escape `FF_DL` (`> 4095 B`), Normal / Extended (`N_TA`) / Mixed (`N_AE`) addressing, `STmin` (`0..127 ms` & `100..900 µs`), `FC.WAIT` / `FC.OVFLW`, `N_Bs` / `N_Cr` |
 | **UDS Server (`lib/uds`)** | Pure C11, static-allocation, zero OS/malloc | Sessions (`0x10`: `01`/`02`/`03`), `ECUReset` (`0x11 01`), `ClearDTC` (`0x14`), `ReadDTC` (`0x19`: `01`/`02`/`0A`), `ReadDID` (`0x22`: `0xF186`/`0xF189`/`0xFD00`), `RoutineControl` (`0x31`: `FF00`/`FF01`/`F000`), Download (`0x34`/`0x36`/`0x37`), `TesterPresent` (`0x3E`), `NRC 0x78` `ResponsePending`, `S3server` (`5000 ms`) |
-| **1 µs Hardware Clock** | `TIM2` (`32-bit`, `PSC = 200 - 1` on `200 MHz` APB1) + `TIM2_IRQHandler` | Race-free, monotonic 64-bit microsecond timestamp (`can_node_time_us64()`) with `UIF` carry handling and Cortex-M7 `__DSB()` |
-| **FDCAN Hardware Port** | STM32H7 HAL FDCAN + `TX Event FIFO` (`16` entries) | True wire TX confirmations (`FDCAN_STORE_TX_EVENTS`) via `MessageMarker` -> `isotp_on_tx_done()`, `80 MHz PLL1Q` `500k / 2M` timings, ISO CAN-FD mode, TDC (`TDCO = 30`), hardware acceptance filters, non-blocking Bus-Off recovery |
+| **1 µs Hardware Clock** | `TIM2` (`32-bit`, `PSC = 200 - 1` on `200 MHz` APB1) + `TIM2_IRQHandler` | Race-free, monotonic 64-bit microsecond timestamp (`can_node_time_us64()` / `can_node_time_us32()`) with `UIF` carry handling and Cortex-M7 `__DSB()` |
+| **FDCAN Hardware Port** | STM32H7 HAL FDCAN + `TX Event FIFO` (`16` entries) | Wire-confirmed `ECUReset` gating via `FDCAN_STORE_TX_EVENTS` + `MessageMarker`, `80 MHz PLL1Q` `500k / 2M` timings, ISO CAN-FD mode, TDC (`TDCO = 30`), hardware acceptance filters, non-blocking Bus-Off recovery |
 | **Memory Placement** | `DTCMRAM` (`128 KB`) + `RAM_D1` AXI-SRAM (`512 KB @ 0x24000000`) | `8192 B` ISO-TP `rx_buffer` + `64 KB` virtual download slot placed in `.ram_d1_bss`, leaving `DTCMRAM` free for stacks and PCAN USB buffers |
 | **Non-Blocking Telemetry** | `USART3` ST-LINK VCP (`115200 8N1`), `1024 B` TX ring | Pumps max 1 byte/poll only on idle ticks so `STmin = 100 µs` (`0xF1`) is never delayed |
 
@@ -24,10 +24,11 @@ Production port of [`leoembeddeder/can-node`](https://github.com/leoembeddeder/c
 | **Option A (Default)** | `Release` / `Debug` | `FDCAN1` (`PH13`/`PH14`) runs the `can-node` UDS/ISO-TP ECU (`LED1` = heartbeat, `LED2` = CAN RX/TX) | Connect an external **PCAN-USB FD** adapter to the STM32H745I-DISCO `FDCAN1` connector (+ 120 Ω termination) and drive tests from EcuBus |
 | **Option B (Single-Board)** | `SingleBoard-Release` / `SingleBoard-Debug` | `FDCAN1` runs **PCAN-USB Pro FD** USB bridge; `FDCAN2` (`PB13`/`PB5`) runs the `can-node` UDS/ISO-TP ECU | Connect a short 2-wire CAN cable between `FDCAN1` and `FDCAN2` (+ 120 Ω termination) on one STM32H745I-DISCO board; connect `CN13` (`USB_FS`) to host PC running EcuBus |
 
-### Configurability (`UDS_REQUEST_MAX` & `rx_buffer`)
+### Configurability (`UDS_REQUEST_MAX`, `rx_buffer`, & ISO-TP Addressing)
 
 - Default configuration sets `CAN_NODE_UDS_BLOCK_DATA_MAX = 4096` (`UDS_REQUEST_MAX = 4098 B` in `0x36 TransferData`) and `CAN_NODE_ISOTP_RX_BUF_SIZE = 8192 B`. Because `4098 > 4095`, `0x36` uploads natively trigger **ISO 15765-2:2016 32-bit Escape FirstFrames (`FF_DL > 4095`)** end-to-end!
 - For upstream `can-node` parity (`UDS_REQUEST_MAX = 1026 B`), configure with `-DCAN_NODE_UDS_BLOCK_DATA_MAX=1024` (retaining `8192 B` `rx_buffer`).
+- ISO 15765-2 addressing format can be switched at compile time via `-DCAN_NODE_ADDR_MODE=0` (`0`=Normal, `1`=Extended `N_TA`, `2`=Mixed `N_AE`), `-DCAN_NODE_TX_ADDR=0x..`, and `-DCAN_NODE_RX_ADDR=0x..`.
 
 ---
 
@@ -86,5 +87,5 @@ Configure EcuBus / PCAN: **ISO CAN-FD**, `500 kbps` Nominal / `2.0 Mbps` Data, *
 Prints startup banner plus idle-time summary every 2 seconds (never during active ISO-TP transfers):
 
 ```text
-[can-node] sess=0x01 loopMax=12us rxF=42 txEvt=18 maxRx=4098 req=12 rsp=12 pend=1 tec=0 rec=0
+[can-node] sess=0x01 loopMax=12us rxF=42 txEvt=18 maxRx=4098 req=12 rsp=12 pend=1 tpErr=0/0 tec=0 rec=0
 ```
