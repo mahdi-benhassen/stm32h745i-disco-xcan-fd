@@ -1,0 +1,25 @@
+# GCC & GNU Make build outputs
+/build*
+build-*/
+*.o
+*.d
+*.lst
+*.elf
+*.bin
+*.hex
+*.map
+*.zip
+
+# Keil MDK-ARM build outputs (keep *.uvprojx, startup_*.s, and user sources tracked)
+MDK-ARM/PCAN_PRO_FD/
+MDK-ARM/PCAN_PRO/
+MDK-ARM/PCAN_FD/
+MDK-ARM/RTE/
+MDK-ARM/*.uvoptx
+MDK-ARM/*.uvguix.*
+*.axf
+*.crf
+*.dep
+*.lnp
+*.sct
+*.htm
