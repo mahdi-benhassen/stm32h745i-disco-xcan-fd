@@ -58,8 +58,9 @@ static inline void USBD_CtlPrepareRx(USBD_HandleTypeDef *pdev, uint8_t *pbuf, ui
 
 static inline void USBD_CtlSendStatus(USBD_HandleTypeDef *pdev)
 {
-  /* AT32 usbd_interface_request() auto-sends ZLP when wLength == 0 && ret == USB_OK */
-  if ((pdev->setup.bmRequestType & USB_REQ_RECIPIENT_MASK) == USB_REQ_RECIPIENT_DEVICE)
+  /* AT32 usbd_interface_request() auto-sends ZLP when wLength == 0 && ret == USB_OK;
+   * both DEVICE and OTHER (0x43) recipients require sending the status stage here. */
+  if ((pdev->setup.bmRequestType & USB_REQ_RECIPIENT_MASK) != USB_REQ_RECIPIENT_INTERFACE)
   {
     usbd_ctrl_send_status(pdev);
   }

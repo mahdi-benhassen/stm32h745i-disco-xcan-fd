@@ -160,6 +160,10 @@ void usbd_core_setup_handler(usbd_core_type *udev, uint8_t ept_num)
       /* recipient endpoint request */
       usbd_endpoint_request(udev);
       break;
+    case USB_REQ_RECIPIENT_OTHER:
+      /* PEAK PCAN_USB.sys issues vendor requests with recipient=OTHER (0xC3 / 0x43) */
+      usbd_device_request(udev);
+      break;
     default:
       usbd_ctrl_unsupport(udev);
       break;

@@ -18,8 +18,9 @@ struct t_can_dev
   uint32_t rx_ovfs;
 
   struct t_can_msg tx_fifo[CAN_TX_FIFO_SIZE];
-  uint32_t tx_head;
-  uint32_t tx_tail;
+  volatile uint32_t tx_head;
+  volatile uint32_t tx_tail;
+  uint64_t last_tx_us;
   uint8_t  last_status;
   uint8_t  silent_mode;
   uint8_t  loopback_mode;
@@ -527,6 +528,7 @@ int pcan_can_init_ex(int bus, uint32_t bitrate)
   dev->force_20ab = 0U;
   dev->tx_head = 0U;
   dev->tx_tail = 0U;
+  dev->last_tx_us = 0U;
   dev->last_status = 0U;
 
   can_apply_config(dev);
@@ -600,6 +602,7 @@ void pcan_can_tx_abort(int bus)
   struct t_can_dev *dev = &can_dev_array[bus];
   dev->tx_head = 0U;
   dev->tx_tail = 0U;
+  dev->last_tx_us = 0U;
 
   if ((dev->is_physical != 0U) && (dev->can_x != NULL))
   {
@@ -696,6 +699,20 @@ int pcan_can_write(int bus, struct t_can_msg *p_msg)
   return 0;
 }
 
+uint32_t pcan_can_tx_free_slots(int bus)
+{
+  if ((bus < 0) || (bus >= CAN_BUS_TOTAL))
+  {
+    return 0U;
+  }
+
+  const struct t_can_dev *dev = &can_dev_array[bus];
+  uint32_t head = dev->tx_head;
+  uint32_t tail = dev->tx_tail;
+  uint32_t used = (head + CAN_TX_FIFO_SIZE - tail) % CAN_TX_FIFO_SIZE;
+  return (CAN_TX_FIFO_SIZE - 1U) - used;
+}
+
 static void can_flush_tx_fifo(int bus)
 {
   struct t_can_dev *dev = &can_dev_array[bus];
@@ -710,6 +727,15 @@ static void can_flush_tx_fifo(int bus)
   while (dev->tx_tail != dev->tx_head)
   {
     struct t_can_msg *p_msg = &dev->tx_fifo[dev->tx_tail];
+    if ((p_msg->tx_delay_us != 0U) && (dev->last_tx_us != 0U))
+    {
+      uint64_t now_us = pcan_timestamp_us64();
+      if ((now_us - dev->last_tx_us) < (uint64_t)p_msg->tx_delay_us)
+      {
+        break;
+      }
+    }
+
     can_txbuf_type tx = {0};
 
     if ((p_msg->flags & MSG_FLAG_EXT) != 0U)
@@ -750,10 +776,13 @@ static void can_flush_tx_fifo(int bus)
 
     sent_any = 1U;
     dev->tx_msgs++;
+    uint64_t ts64 = pcan_timestamp_us64();
+    dev->last_tx_us = ts64;
     if (dev->tx_isr != NULL)
     {
       struct t_can_msg echo = *p_msg;
-      echo.timestamp = pcan_timestamp_us();
+      echo.timestamp64 = ts64;
+      echo.timestamp = (uint32_t)ts64;
       (void)dev->tx_isr((uint8_t)bus, &echo);
     }
 
@@ -785,7 +814,8 @@ static void can_poll_rx_fifo(int bus)
     }
 
     struct t_can_msg msg = {0};
-    msg.timestamp = pcan_timestamp_us();
+    msg.timestamp64 = pcan_timestamp_us64();
+    msg.timestamp = (uint32_t)msg.timestamp64;
     msg.id = rx.id;
     msg.flags = (rx.id_type == CAN_ID_EXTENDED) ? MSG_FLAG_EXT : MSG_FLAG_STD;
 
