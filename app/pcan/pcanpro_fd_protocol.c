@@ -37,6 +37,8 @@ static struct
   uint32_t last_time_flush;
   uint8_t  can_drv_loaded;
   uint8_t  lin_drv_loaded;
+  uint8_t  cal_enabled;
+  uint8_t  fast_fwd;
 
   struct
   {
@@ -46,6 +48,7 @@ static struct
     uint8_t   err_mask;
     uint32_t  channel_nr;
     uint16_t  opt_mask;
+    uint16_t  pending_tx_delay_us;
     uint8_t   led_is_busy;
 
     struct ucan_timing_slow slow_br;
@@ -61,6 +64,8 @@ static struct
 } pcan_device =
 {
   .device_nr = 0xFFFFFFFFU,
+  .cal_enabled = 1U,
+  .fast_fwd = 0U,
   .can[0] =
   {
     .channel_nr = 0xFFFFFFFFU,
@@ -359,7 +364,7 @@ static int pcan_protocol_rx_frame(uint8_t channel, struct t_can_msg *pmsg)
   }
 
   pcan_msg->channel_dlc = (uint8_t)UCAN_MSG_CHANNEL_DLC(channel, pcan_fd_len2dlc[payload_len]);
-  pcan_msg->client = pmsg->dummy;
+  pcan_msg->client = 0U;
   pcan_msg->flags = 0U;
   pcan_msg->tag_low = 0U;
   pcan_msg->tag_high = 0U;
@@ -384,19 +389,36 @@ static int pcan_protocol_rx_frame(uint8_t channel, struct t_can_msg *pmsg)
       pcan_msg->flags |= UCAN_MSG_ERROR_STATE_IND;
     }
   }
+  if ((pmsg->flags & MSG_FLAG_SINGLE_SHOT) != 0U)
+  {
+    pcan_msg->flags |= UCAN_MSG_SINGLE_SHOT;
+  }
   if ((pmsg->flags & MSG_FLAG_ECHO) != 0U)
   {
-    pcan_msg->flags |= UCAN_MSG_API_SRR | UCAN_MSG_HW_SRR;
+    if ((pmsg->flags & MSG_FLAG_ECHO_API) != 0U)
+    {
+      pcan_msg->flags |= UCAN_MSG_API_SRR;
+    }
+    if ((pmsg->flags & MSG_FLAG_ECHO_HW) != 0U)
+    {
+      pcan_msg->flags |= UCAN_MSG_HW_SRR;
+    }
+    pcan_msg->client = pmsg->dummy;
+    pcan_msg->tag_low = pmsg->tag_low;
+    pcan_msg->tag_high = pmsg->tag_high;
   }
-  else
-  {
-    pcan_msg->ts_low = pmsg->timestamp;
-  }
+
+  pcan_msg->ts_low = (uint32_t)pmsg->timestamp64;
+  pcan_msg->ts_high = (uint32_t)(pmsg->timestamp64 >> 32);
 
   pcan_msg->can_id = pmsg->id;
   if (payload_len > 0U)
   {
     memcpy(pcan_msg->d, pmsg->data, payload_len);
+  }
+  if (pcan_device.fast_fwd != 0U)
+  {
+    (void)pcan_protocol_try_flush_data();
   }
   return 0;
 }
@@ -479,17 +501,33 @@ static int pcan_protocol_tx_frame(const struct ucan_tx_msg *pmsg, uint16_t msg_b
   {
     msg.flags |= MSG_FLAG_EXT;
   }
+  if ((pmsg->flags & UCAN_MSG_SINGLE_SHOT) != 0U)
+  {
+    msg.flags |= MSG_FLAG_SINGLE_SHOT;
+  }
+  if ((pmsg->flags & UCAN_MSG_API_SRR) != 0U)
+  {
+    msg.flags |= MSG_FLAG_ECHO_API;
+  }
   if ((pmsg->flags & UCAN_MSG_HW_SRR) != 0U)
   {
-    msg.flags |= MSG_FLAG_ECHO;
+    msg.flags |= MSG_FLAG_ECHO_HW;
+  }
+  if ((msg.flags & MSG_FLAG_ECHO) != 0U)
+  {
     msg.dummy = pmsg->client;
+    msg.tag_low = pmsg->tag_low;
+    msg.tag_high = pmsg->tag_high;
   }
 
   if (msg.size > 0U)
   {
     memcpy(msg.data, pmsg->d, msg.size);
   }
-  msg.timestamp = pcan_timestamp_us();
+  msg.timestamp64 = pcan_timestamp_us64();
+  msg.timestamp = (uint32_t)msg.timestamp64;
+  msg.tx_delay_us = pcan_device.can[channel].pending_tx_delay_us;
+  pcan_device.can[channel].pending_tx_delay_us = 0U;
 
   (void)pcan_can_write(channel, &msg);
   return 0;
@@ -594,6 +632,7 @@ static void pcan_protocol_process_cmd(const uint8_t *ptr, uint16_t size)
           pcan_can_set_20ab_mode(channel, (pcan_device.can[channel].opt_mask & UCAN_OPTION_20AB_MODE) != 0U);
           pcan_can_set_bus_active(channel, 0U);
           pcan_device.can[channel].bus_active = 0U;
+          pcan_device.can[channel].pending_tx_delay_us = 0U;
         }
         break;
 
@@ -667,6 +706,7 @@ static void pcan_protocol_process_cmd(const uint8_t *ptr, uint16_t size)
       case UCAN_CMD_TX_ABORT:
         if (channel < CAN_CHANNEL_MAX)
         {
+          pcan_device.can[channel].pending_tx_delay_us = 0U;
           pcan_can_tx_abort(channel);
         }
         break;
@@ -674,16 +714,24 @@ static void pcan_protocol_process_cmd(const uint8_t *ptr, uint16_t size)
       case UCAN_CMD_SET_EN_OPTION:
         if (channel < CAN_CHANNEL_MAX)
         {
-          struct ucan_option opt;
+          struct ucan_usb_option opt;
           memcpy(&opt, ptr, sizeof(opt));
-          pcan_device.can[channel].opt_mask |= opt.mask;
-          if ((opt.mask & UCAN_OPTION_ISO_MODE) != 0U)
+          pcan_device.can[channel].opt_mask |= opt.ext_mask;
+          if ((opt.ext_mask & UCAN_OPTION_ISO_MODE) != 0U)
           {
             pcan_can_set_iso_mode(channel, 1U);
           }
-          if ((opt.mask & UCAN_OPTION_20AB_MODE) != 0U)
+          if ((opt.ext_mask & UCAN_OPTION_20AB_MODE) != 0U)
           {
             pcan_can_set_20ab_mode(channel, 1U);
+          }
+          if ((opt.usb_mask & UCAN_USB_OPTION_CALIBRATION) != 0U)
+          {
+            pcan_device.cal_enabled = 1U;
+          }
+          if ((opt.usb_mask & UCAN_USB_OPTION_FAST_FWD) != 0U)
+          {
+            pcan_device.fast_fwd = 1U;
           }
         }
         break;
@@ -691,16 +739,24 @@ static void pcan_protocol_process_cmd(const uint8_t *ptr, uint16_t size)
       case UCAN_CMD_CLR_DIS_OPTION:
         if (channel < CAN_CHANNEL_MAX)
         {
-          struct ucan_option opt;
+          struct ucan_usb_option opt;
           memcpy(&opt, ptr, sizeof(opt));
-          pcan_device.can[channel].opt_mask &= (uint16_t)(~opt.mask);
-          if ((opt.mask & UCAN_OPTION_ISO_MODE) != 0U)
+          pcan_device.can[channel].opt_mask &= (uint16_t)(~opt.ext_mask);
+          if ((opt.ext_mask & UCAN_OPTION_ISO_MODE) != 0U)
           {
             pcan_can_set_iso_mode(channel, 0U);
           }
-          if ((opt.mask & UCAN_OPTION_20AB_MODE) != 0U)
+          if ((opt.ext_mask & UCAN_OPTION_20AB_MODE) != 0U)
           {
             pcan_can_set_20ab_mode(channel, 0U);
+          }
+          if ((opt.usb_mask & UCAN_USB_OPTION_CALIBRATION) != 0U)
+          {
+            pcan_device.cal_enabled = 0U;
+          }
+          if ((opt.usb_mask & UCAN_USB_OPTION_FAST_FWD) != 0U)
+          {
+            pcan_device.fast_fwd = 0U;
           }
         }
         break;
@@ -774,12 +830,19 @@ static void pcan_protocol_process_cmd(const uint8_t *ptr, uint16_t size)
       case UCAN_CMD_END_OF_COLLECTION:
         return;
 
+      case UCAN_CMD_RX_BARRIER:
+        if (channel < CAN_CHANNEL_MAX)
+        {
+          /* UCAN_STMSG_RB is bit 4 (0x10) of channel_p_w_b */
+          pcan_protocol_send_status(channel, 0x01U);
+        }
+        break;
+
       case UCAN_CMD_RESERVED2:
       case UCAN_CMD_WR_ERR_CNT:
       case UCAN_CMD_SET_ERR_GEN1:
       case UCAN_CMD_SET_ERR_GEN2:
       case UCAN_CMD_DIS_ERR_GEN:
-      case UCAN_CMD_RX_BARRIER:
       case UCAN_CMD_SET_ERR_GEN_S:
       default:
         break;
@@ -875,6 +938,15 @@ void pcan_protocol_process_data(uint8_t ep, uint8_t *ptr, uint16_t size)
         break;
 
       case UCAN_MSG_CAN_TX_PAUSE:
+        if (msg_size >= sizeof(struct ucan_tx_pause))
+        {
+          struct ucan_tx_pause pause;
+          memcpy(&pause, &buf[pos], sizeof(pause));
+          uint32_t next_delay = (uint32_t)pcan_device.can[ch].pending_tx_delay_us +
+                                (uint32_t)UCAN_TXPAUSE_DELAY(pause.delay);
+          pcan_device.can[ch].pending_tx_delay_us =
+              (next_delay > 0xFFFFU) ? 0xFFFFU : (uint16_t)next_delay;
+        }
         break;
 
       default:
@@ -953,16 +1025,20 @@ void pcan_protocol_poll(void)
     return;
   }
 
-  struct ucan_usb_ts_msg *pts = pcan_data_alloc_buffer(
-      UCAN_USB_MSG_CALIBRATION, (uint16_t)sizeof(struct ucan_usb_ts_msg));
-  if (pts == NULL)
-  {
-    return;
-  }
-
-  pts->usb_frame_index = pcan_usb_frame_number();
-  pts->unused = 0U;
   pcan_device.last_time_sync = ts_ms;
+
+  if (pcan_device.cal_enabled != 0U)
+  {
+    struct ucan_usb_ts_msg *pts = pcan_data_alloc_buffer(
+        UCAN_USB_MSG_CALIBRATION, (uint16_t)sizeof(struct ucan_usb_ts_msg));
+    if (pts == NULL)
+    {
+      return;
+    }
+
+    pts->usb_frame_index = pcan_usb_frame_number();
+    pts->unused = 0U;
+  }
 
   for (uint8_t i = 0U; i < CAN_CHANNEL_MAX; i++)
   {
