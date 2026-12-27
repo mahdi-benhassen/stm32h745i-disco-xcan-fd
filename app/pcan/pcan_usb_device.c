@@ -16,13 +16,15 @@
 #include "hpm_usbd_compat.h"
 #include "pcan_usb_ids.h"
 #include "pcanpro_usbd.h"
+#include "pcanpro_can.h"
 #include "pcanpro_protocol.h"
 #include "pcan_usb_device.h"
 #include "plin_protocol.h"
 
-#define PCAN_USB_CONFIG_DESC_LEN  (111U)
-#define PCAN_RX_RING_SLOTS        (16U)
-#define PCAN_RX_BACKPRESSURE_MIN  (6U)
+#define PCAN_USB_CONFIG_DESC_LEN      (111U)
+#define PCAN_RX_RING_SLOTS            (16U)
+#define PCAN_RX_BACKPRESSURE_MIN      (6U)
+#define PCAN_CAN_TX_BACKPRESSURE_MIN  (36U)
 #define PCAN_EP0_OUT_RING_SLOTS   (4U)
 #define PCAN_TX_BOUNCE_SLOTS      (4U)
 #define PCAN_TX_BOUNCE_SIZE       (2048U)
@@ -356,6 +358,23 @@ static uint32_t rx_ring_free_slots(void)
   return (PCAN_RX_RING_SLOTS - 1U) - used;
 }
 
+static bool ep_can_accept_rx(uint8_t ep)
+{
+  if (rx_ring_free_slots() < PCAN_RX_BACKPRESSURE_MIN)
+  {
+    return false;
+  }
+  if (ep == PCAN_USB_EP_MSGOUT_CH1)
+  {
+    return pcan_can_tx_free_slots(CAN_BUS_1) >= PCAN_CAN_TX_BACKPRESSURE_MIN;
+  }
+  if (ep == PCAN_USB_EP_MSGOUT_CH2)
+  {
+    return pcan_can_tx_free_slots(CAN_BUS_2) >= PCAN_CAN_TX_BACKPRESSURE_MIN;
+  }
+  return true;
+}
+
 static void pcan_ep_out_cb(uint8_t busid, uint8_t ep, uint32_t nbytes)
 {
   uint8_t *rx_buf = ep_rx_buf_for_addr(ep);
@@ -381,7 +400,7 @@ static void pcan_ep_out_cb(uint8_t busid, uint8_t ep, uint32_t nbytes)
     g_rx_head = next_head;
   }
 
-  if (rx_ring_free_slots() >= PCAN_RX_BACKPRESSURE_MIN)
+  if (ep_can_accept_rx(ep))
   {
     uint16_t mps = g_negotiated_mps;
     if ((mps != PCAN_HS_MAX_BULK_PACKET_SIZE) && (mps != PCAN_FS_MAX_BULK_PACKET_SIZE))
@@ -528,7 +547,7 @@ void pcan_usb_device_poll(void)
     }
   }
 
-  if (usb_device_is_configured(0U) && (rx_ring_free_slots() >= PCAN_RX_BACKPRESSURE_MIN))
+  if (usb_device_is_configured(0U))
   {
     uint16_t mps = g_negotiated_mps;
     if ((mps != PCAN_HS_MAX_BULK_PACKET_SIZE) && (mps != PCAN_FS_MAX_BULK_PACKET_SIZE))
@@ -537,13 +556,13 @@ void pcan_usb_device_poll(void)
     }
 
     intc_m_disable_irq(BOARD_USB_IRQn);
-    if (usb_device_is_configured(0U) && (rx_ring_free_slots() >= PCAN_RX_BACKPRESSURE_MIN))
+    if (usb_device_is_configured(0U))
     {
       for (uint8_t i = 0U; i < (uint8_t)(sizeof(g_out_ep_addrs) / sizeof(g_out_ep_addrs[0])); i++)
       {
         uint8_t ep = g_out_ep_addrs[i];
         uint8_t idx = (uint8_t)(ep & 0x0FU);
-        if ((idx < 8U) && (g_ep_rx_paused[idx] != 0U))
+        if ((idx < 8U) && (g_ep_rx_paused[idx] != 0U) && ep_can_accept_rx(ep))
         {
           g_ep_rx_paused[idx] = 0U;
           (void)usbd_ep_start_read(0U, ep, ep_rx_buf_for_addr(ep), mps);
