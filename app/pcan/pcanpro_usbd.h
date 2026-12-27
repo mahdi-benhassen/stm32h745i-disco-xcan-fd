@@ -19,10 +19,13 @@
 #define PCAN_LIN_INTERFACE_STR_INDEX  6U
 #endif
 
+#define PCAN_CAN_TX_BACKPRESSURE_MIN  20U
+
 struct t_class_data
 {
   uint8_t  ep_tx_in_use[8];
   uint8_t  ep_tx_need_zlp[8];
+  volatile uint8_t ep_rx_paused[2];
   uint8_t  buffer_cmd[PCAN_DATA_PACKET_SIZE];
   uint8_t  buffer_data[PCAN_DATA_PACKET_SIZE];
   uint8_t  buffer_ch2[PCAN_DATA_PACKET_SIZE];
@@ -30,3 +33,5 @@ struct t_class_data
 
 extern usbd_class_handler usbd_pcanpro;
 extern volatile uint32_t pcan_bulk_out_rx_len;
+
+void pcan_usbd_resume_rx(usbd_core_type *pdev);

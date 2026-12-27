@@ -48,6 +48,7 @@ void pcan_usb_device_init(void)
 void pcan_usb_device_poll(void)
 {
   usbd_irq_handler(&otg_core_struct);
+  pcan_usbd_resume_rx(&otg_core_struct.dev);
 }
 
 uint16_t pcan_usb_frame_number(void)

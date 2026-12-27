@@ -2,6 +2,7 @@
 #include "pcan_usb_ids.h"
 #include "pcan_usbd_desc.h"
 #include "pcanpro_usbd.h"
+#include "pcanpro_can.h"
 #include "pcanpro_protocol.h"
 
 #define PCAN_USB_CONFIG_DESC_LEN  (111U)
@@ -95,6 +96,8 @@ static void pcan_reset_ep_tx_flags(void)
 {
   memset(pcan_class_data.ep_tx_in_use, 0, sizeof(pcan_class_data.ep_tx_in_use));
   memset(pcan_class_data.ep_tx_need_zlp, 0, sizeof(pcan_class_data.ep_tx_need_zlp));
+  pcan_class_data.ep_rx_paused[0] = 0U;
+  pcan_class_data.ep_rx_paused[1] = 0U;
 }
 
 static usb_sts_type pcan_usbd_init_handler(void *udev)
@@ -225,15 +228,51 @@ static usb_sts_type pcan_usbd_out_handler(void *udev, uint8_t ept_num)
   else if (ep_addr == (PCAN_USB_EP_MSGOUT_CH1 & 0x0FU))
   {
     pcan_protocol_process_data(ep_addr, pcan_class_data.buffer_data, rx_len);
-    usbd_ept_recv(pdev, PCAN_USB_EP_MSGOUT_CH1, pcan_class_data.buffer_data, PCAN_FS_MAX_BULK_PACKET_SIZE);
+    if (pcan_can_tx_free_slots(CAN_BUS_1) >= PCAN_CAN_TX_BACKPRESSURE_MIN)
+    {
+      usbd_ept_recv(pdev, PCAN_USB_EP_MSGOUT_CH1, pcan_class_data.buffer_data, PCAN_FS_MAX_BULK_PACKET_SIZE);
+    }
+    else
+    {
+      pcan_class_data.ep_rx_paused[CAN_BUS_1] = 1U;
+    }
   }
   else if (ep_addr == (PCAN_USB_EP_MSGOUT_CH2 & 0x0FU))
   {
     pcan_protocol_process_data(ep_addr, pcan_class_data.buffer_ch2, rx_len);
-    usbd_ept_recv(pdev, PCAN_USB_EP_MSGOUT_CH2, pcan_class_data.buffer_ch2, PCAN_FS_MAX_BULK_PACKET_SIZE);
+    if (pcan_can_tx_free_slots(CAN_BUS_2) >= PCAN_CAN_TX_BACKPRESSURE_MIN)
+    {
+      usbd_ept_recv(pdev, PCAN_USB_EP_MSGOUT_CH2, pcan_class_data.buffer_ch2, PCAN_FS_MAX_BULK_PACKET_SIZE);
+    }
+    else
+    {
+      pcan_class_data.ep_rx_paused[CAN_BUS_2] = 1U;
+    }
   }
 
   return USB_OK;
+}
+
+void pcan_usbd_resume_rx(usbd_core_type *pdev)
+{
+  if ((pdev == NULL) || (pdev->conn_state != USB_CONN_STATE_CONFIGURED))
+  {
+    return;
+  }
+
+  if ((pcan_class_data.ep_rx_paused[CAN_BUS_1] != 0U) &&
+      (pcan_can_tx_free_slots(CAN_BUS_1) >= PCAN_CAN_TX_BACKPRESSURE_MIN))
+  {
+    pcan_class_data.ep_rx_paused[CAN_BUS_1] = 0U;
+    usbd_ept_recv(pdev, PCAN_USB_EP_MSGOUT_CH1, pcan_class_data.buffer_data, PCAN_FS_MAX_BULK_PACKET_SIZE);
+  }
+
+  if ((pcan_class_data.ep_rx_paused[CAN_BUS_2] != 0U) &&
+      (pcan_can_tx_free_slots(CAN_BUS_2) >= PCAN_CAN_TX_BACKPRESSURE_MIN))
+  {
+    pcan_class_data.ep_rx_paused[CAN_BUS_2] = 0U;
+    usbd_ept_recv(pdev, PCAN_USB_EP_MSGOUT_CH2, pcan_class_data.buffer_ch2, PCAN_FS_MAX_BULK_PACKET_SIZE);
+  }
 }
 
 static usb_sts_type pcan_usbd_event_handler(void *udev, usbd_event_type event)
