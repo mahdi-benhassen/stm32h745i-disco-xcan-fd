@@ -12,7 +12,11 @@ enum
 struct t_can_msg
 {
   uint32_t timestamp;
+  uint32_t timestamp_hi;
   uint32_t id;
+  uint32_t tag_low;
+  uint32_t tag_high;
+  uint16_t tx_delay_us;
   uint8_t  flags;
   uint8_t  size;
   uint8_t  dummy;
@@ -36,14 +40,17 @@ struct t_can_bitrate
   uint8_t sjw;
 };
 
-#define MSG_FLAG_STD  (0<<0)
-#define MSG_FLAG_EXT  (1<<0)
-#define MSG_FLAG_RTR  (1<<1)
-#define MSG_FLAG_ECHO (1<<3)
+#define MSG_FLAG_STD          (0u << 0)
+#define MSG_FLAG_EXT          (1u << 0)
+#define MSG_FLAG_RTR          (1u << 1)
+#define MSG_FLAG_ECHO_API     (1u << 2)
+#define MSG_FLAG_ECHO_HW      (1u << 3)
+#define MSG_FLAG_ECHO         (MSG_FLAG_ECHO_API | MSG_FLAG_ECHO_HW)
 /* FDCAN */
-#define MSG_FLAG_BRS   (1<<4)
-#define MSG_FLAG_FD    (1<<5)
-#define MSG_FLAG_ESI   (1<<6)
+#define MSG_FLAG_BRS          (1u << 4)
+#define MSG_FLAG_FD           (1u << 5)
+#define MSG_FLAG_ESI          (1u << 6)
+#define MSG_FLAG_SINGLE_SHOT  (1u << 7)
 
 #define CAN_INT_FILTER_MAX (14)
 #define CAN_EXT_FILTER_MAX (2)
@@ -56,6 +63,8 @@ void pcan_can_set_silent( int bus, uint8_t silent_mode );
 void pcan_can_set_iso_mode( int bus, uint8_t iso_mode );
 void pcan_can_set_loopback( int bus, uint8_t loopback );
 void pcan_can_set_bus_active( int bus, uint16_t mode );
+void pcan_can_tx_abort( int bus );
+uint32_t pcan_can_tx_free_slots( int bus );
 void pcan_can_set_bitrate( int bus, uint32_t bitrate, int is_data_bitrate );
 void pcan_can_set_bitrate_ex( int bus, uint16_t brp, uint8_t tseg1, uint8_t tseg2, uint8_t sjw );
 int pcan_can_write( int bus, struct t_can_msg *p_msg );

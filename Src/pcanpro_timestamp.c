@@ -56,3 +56,20 @@ uint32_t pcan_timestamp_us( void )
 
   return (tim_hi<<16u)|tim_lo;
 }
+
+uint64_t pcan_timestamp_us64( void )
+{
+  static uint32_t last_us = 0u;
+  static uint32_t wrap_hi = 0u;
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  uint32_t now = pcan_timestamp_us();
+  if( now < last_us )
+  {
+    wrap_hi++;
+  }
+  last_us = now;
+  uint64_t ts = (((uint64_t)wrap_hi) << 32u) | (uint64_t)now;
+  __set_PRIMASK( primask );
+  return ts;
+}

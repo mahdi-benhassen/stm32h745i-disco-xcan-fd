@@ -23,8 +23,9 @@ static struct t_can_dev
   uint32_t rx_ovfs;
 
   struct t_can_msg tx_fifo[CAN_TX_FIFO_SIZE];
-  uint32_t tx_head;
-  uint32_t tx_tail;
+  volatile uint32_t tx_head;
+  volatile uint32_t tx_tail;
+  uint64_t last_tx_us;
   uint32_t esr_reg;
   int (*rx_isr)( uint8_t, struct  t_can_msg* );
   int (*tx_isr)( uint8_t, struct  t_can_msg* );
@@ -172,7 +173,7 @@ static int _can_send( CAN_HandleTypeDef *p_can, struct t_can_msg *p_msg )
   CAN_TxHeaderTypeDef msg = { .TransmitGlobalTime = DISABLE };
   uint32_t txMailbox = 0;
 
-  if( HAL_CAN_IsTxMessagePending( p_can, CAN_TX_MAILBOX0 ) )
+  if( HAL_CAN_GetTxMailboxesFreeLevel( p_can ) == 0u )
     return -1;
 
   if( p_msg->flags & MSG_FLAG_EXT )
@@ -200,24 +201,63 @@ static void pcan_can_flush_tx( int bus )
   struct t_can_dev *p_dev = &can_dev_array[bus];
   struct t_can_msg *p_msg;
 
-  /* empty fifo */
-  if( p_dev->tx_head == p_dev->tx_tail )
-    return;
-
   if( !p_dev->dev )
     return;
-  
-  p_msg = &p_dev->tx_fifo[p_dev->tx_tail];
-  if( _can_send( p_dev->dev, p_msg ) < 0 )
+
+  while( p_dev->tx_head != p_dev->tx_tail )
+  {
+    p_msg = &p_dev->tx_fifo[p_dev->tx_tail];
+    if( ( p_msg->tx_delay_us != 0u ) && ( p_dev->last_tx_us != 0u ) )
+    {
+      uint64_t now_us = pcan_timestamp_us64();
+      if( ( now_us - p_dev->last_tx_us ) < (uint64_t)p_msg->tx_delay_us )
+        break;
+    }
+
+    if( _can_send( p_dev->dev, p_msg ) < 0 )
+      break;
+
+    uint64_t ts64 = pcan_timestamp_us64();
+    p_dev->last_tx_us = ts64;
+    p_msg->timestamp = (uint32_t)ts64;
+    p_msg->timestamp_hi = (uint32_t)(ts64 >> 32u);
+
+    if( p_dev->tx_isr )
+    {
+      (void)p_dev->tx_isr( (uint8_t)bus, p_msg );
+    }
+
+    /* update fifo index */
+    p_dev->tx_tail = (p_dev->tx_tail + 1u) & (CAN_TX_FIFO_SIZE - 1u);
+  }
+}
+
+uint32_t pcan_can_tx_free_slots( int bus )
+{
+  if( ( bus < 0 ) || ( bus >= CAN_BUS_TOTAL ) )
+    return 0u;
+
+  const struct t_can_dev *p_dev = &can_dev_array[bus];
+  uint32_t head = p_dev->tx_head;
+  uint32_t tail = p_dev->tx_tail;
+  uint32_t used = (head - tail) & (CAN_TX_FIFO_SIZE - 1u);
+  return (CAN_TX_FIFO_SIZE - 1u) - used;
+}
+
+void pcan_can_tx_abort( int bus )
+{
+  if( ( bus < 0 ) || ( bus >= CAN_BUS_TOTAL ) )
     return;
 
-  if( p_dev->tx_isr )
-  {
-    (void)p_dev->tx_isr( bus, p_msg );
-  }
+  struct t_can_dev *p_dev = &can_dev_array[bus];
+  p_dev->tx_tail = p_dev->tx_head;
+  p_dev->last_tx_us = 0u;
 
-  /* update fifo index */
-  p_dev->tx_tail = (p_dev->tx_tail+1)&(CAN_TX_FIFO_SIZE-1);
+  CAN_HandleTypeDef *p_can = p_dev->dev;
+  if( p_can )
+  {
+    (void)HAL_CAN_AbortTxRequest( p_can, CAN_TX_MAILBOX0 | CAN_TX_MAILBOX1 | CAN_TX_MAILBOX2 );
+  }
 }
 
 int pcan_can_write( int bus, struct t_can_msg *p_msg )
@@ -335,7 +375,7 @@ int pcan_can_init_ex( int bus, uint32_t bitrate )
   p_can->Init.AutoBusOff = ENABLE;
   p_can->Init.AutoWakeUp = ENABLE;
 
-  p_can->Init.AutoRetransmission = DISABLE;
+  p_can->Init.AutoRetransmission = ENABLE;
   p_can->Init.ReceiveFifoLocked = DISABLE;
   p_can->Init.TransmitFifoPriority = ENABLE;
   
@@ -407,13 +447,13 @@ void pcan_can_set_bus_active( int bus, uint16_t mode )
 
   if( mode )
   {
-    HAL_CAN_Start( p_can );
-    HAL_CAN_AbortTxRequest( p_can, CAN_TX_MAILBOX0 | CAN_TX_MAILBOX1 | CAN_TX_MAILBOX2 );
+    pcan_can_tx_abort( bus );
+    (void)HAL_CAN_Start( p_can );
   }
   else
   {
-    HAL_CAN_AbortTxRequest( p_can, CAN_TX_MAILBOX0 | CAN_TX_MAILBOX1 | CAN_TX_MAILBOX2 );
-    HAL_CAN_Stop( p_can );
+    pcan_can_tx_abort( bus );
+    (void)HAL_CAN_Stop( p_can );
   }
 }
 
@@ -498,11 +538,13 @@ void pcan_can_set_bitrate_ex( int bus, uint16_t brp, uint8_t tseg1, uint8_t tseg
 
 static void pcan_can_tx_complete( int bus, int mail_box )
 {
+  (void)mail_box;
   ++can_dev_array[bus].tx_msgs;
 }
 
 static void pcan_can_tx_err( int bus, int mail_box )
 {
+  (void)mail_box;
   ++can_dev_array[bus].tx_errs;
 }
 
@@ -592,8 +634,10 @@ static void pcan_can_isr_frame( CAN_HandleTypeDef *hcan, uint32_t fifo )
     msg.flags |= MSG_FLAG_RTR;
   }
 
-  msg.size = hdr.DLC;
-  msg.timestamp = pcan_timestamp_us();
+  msg.size = (uint8_t)hdr.DLC;
+  uint64_t ts64 = pcan_timestamp_us64();
+  msg.timestamp = (uint32_t)ts64;
+  msg.timestamp_hi = (uint32_t)(ts64 >> 32u);
   
   if( p_dev->rx_isr )
   {

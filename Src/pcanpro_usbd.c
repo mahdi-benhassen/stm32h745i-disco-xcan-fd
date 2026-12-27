@@ -4,6 +4,7 @@
 #include "usbd_conf.h"
 #include "usbd_helper.h"
 #include "pcanpro_protocol.h"
+#include "pcanpro_can.h"
 #include "pcanpro_usbd.h"
 
 static struct t_class_data pcanpro_data = { 0 };
@@ -212,9 +213,22 @@ __ALIGN_BEGIN  static struct t_pcanpro_description pcanpro_dev __ALIGN_END =
 #endif
 };
 
+static uint32_t pcan_bulk_out_rx_len( const USBD_HandleTypeDef *pdev, uint32_t buf_size )
+{
+  uint32_t mps = ( pdev->dev_speed == USBD_SPEED_HIGH )
+                     ? (uint32_t)PCAN_HS_MAX_BULK_PACKET_SIZE
+                     : (uint32_t)PCAN_FS_MAX_BULK_PACKET_SIZE;
+  return ( mps < buf_size ) ? mps : buf_size;
+}
+
 static uint8_t device_init( USBD_HandleTypeDef *pdev, uint8_t cfgidx )
 {
   USB_ENDPOINT_DESCRIPTOR *p_ep = &pcanpro_dev.ep1_i0;
+  (void)cfgidx;
+
+  memset( pcanpro_data.ep_tx_in_use, 0, sizeof( pcanpro_data.ep_tx_in_use ) );
+  pcanpro_data.ep_rx_paused[0] = 0u;
+  pcanpro_data.ep_rx_paused[1] = 0u;
   
   for( int i = 0; i < pcanpro_dev.if0.bNumEndpoints; i++ )
   {
@@ -243,9 +257,12 @@ static uint8_t device_init( USBD_HandleTypeDef *pdev, uint8_t cfgidx )
   pdev->pClassData = (void*)&pcanpro_data;
 
 
-  USBD_LL_PrepareReceive( pdev, PCAN_USB_EP_CMDOUT, pcanpro_data.cmd_ep_buffer, sizeof( pcanpro_data.cmd_ep_buffer ) );
-  USBD_LL_PrepareReceive( pdev, PCAN_USB_EP_MSGOUT_CH1, pcanpro_data.data1_ep_buffer, sizeof( pcanpro_data.data1_ep_buffer ) );
-  USBD_LL_PrepareReceive( pdev, PCAN_USB_EP_MSGOUT_CH2, pcanpro_data.data2_ep_buffer, sizeof( pcanpro_data.data2_ep_buffer ) );
+  USBD_LL_PrepareReceive( pdev, PCAN_USB_EP_CMDOUT, pcanpro_data.cmd_ep_buffer,
+                          pcan_bulk_out_rx_len( pdev, sizeof( pcanpro_data.cmd_ep_buffer ) ) );
+  USBD_LL_PrepareReceive( pdev, PCAN_USB_EP_MSGOUT_CH1, pcanpro_data.data1_ep_buffer,
+                          pcan_bulk_out_rx_len( pdev, sizeof( pcanpro_data.data1_ep_buffer ) ) );
+  USBD_LL_PrepareReceive( pdev, PCAN_USB_EP_MSGOUT_CH2, pcanpro_data.data2_ep_buffer,
+                          pcan_bulk_out_rx_len( pdev, sizeof( pcanpro_data.data2_ep_buffer ) ) );
 
   return USBD_OK;
 }
@@ -265,6 +282,9 @@ static uint8_t device_deinit( USBD_HandleTypeDef *pdev, uint8_t cfgidx )
       pdev->ep_out[ep_addr & EP_ADDR_MSK].is_used = 0;
   }
   
+  memset( pcanpro_data.ep_tx_in_use, 0, sizeof( pcanpro_data.ep_tx_in_use ) );
+  pcanpro_data.ep_rx_paused[0] = 0u;
+  pcanpro_data.ep_rx_paused[1] = 0u;
   pdev->pClassData = (void*)0;
 #if 0
   PCD_HandleTypeDef *hpcd = (PCD_HandleTypeDef*) pdev->pData;
@@ -341,17 +361,34 @@ static uint8_t device_data_out( USBD_HandleTypeDef *pdev, uint8_t epnum )
   if( epnum == PCAN_USB_EP_CMDOUT )
   {
     pcan_protocol_process_data( epnum, pcanpro_data.cmd_ep_buffer, size );
-    USBD_LL_PrepareReceive( pdev, epnum, pcanpro_data.cmd_ep_buffer, sizeof( pcanpro_data.cmd_ep_buffer ) );
+    USBD_LL_PrepareReceive( pdev, epnum, pcanpro_data.cmd_ep_buffer,
+                            pcan_bulk_out_rx_len( pdev, sizeof( pcanpro_data.cmd_ep_buffer ) ) );
   }
   else if( epnum == PCAN_USB_EP_MSGOUT_CH1 )
   {
     pcan_protocol_process_data( epnum, pcanpro_data.data1_ep_buffer, size );
-    USBD_LL_PrepareReceive( pdev, epnum, pcanpro_data.data1_ep_buffer, sizeof( pcanpro_data.data1_ep_buffer ) );
+    if( pcan_can_tx_free_slots( CAN_BUS_1 ) >= PCAN_CAN_TX_BACKPRESSURE_MIN )
+    {
+      USBD_LL_PrepareReceive( pdev, epnum, pcanpro_data.data1_ep_buffer,
+                              pcan_bulk_out_rx_len( pdev, sizeof( pcanpro_data.data1_ep_buffer ) ) );
+    }
+    else
+    {
+      pcanpro_data.ep_rx_paused[CAN_BUS_1] = 1u;
+    }
   }
   else if( epnum == PCAN_USB_EP_MSGOUT_CH2 )
   {
     pcan_protocol_process_data( epnum, pcanpro_data.data2_ep_buffer, size );
-    USBD_LL_PrepareReceive( pdev, epnum, pcanpro_data.data2_ep_buffer, sizeof( pcanpro_data.data2_ep_buffer ) );
+    if( pcan_can_tx_free_slots( CAN_BUS_2 ) >= PCAN_CAN_TX_BACKPRESSURE_MIN )
+    {
+      USBD_LL_PrepareReceive( pdev, epnum, pcanpro_data.data2_ep_buffer,
+                              pcan_bulk_out_rx_len( pdev, sizeof( pcanpro_data.data2_ep_buffer ) ) );
+    }
+    else
+    {
+      pcanpro_data.ep_rx_paused[CAN_BUS_2] = 1u;
+    }
   }
   else
   {
@@ -359,6 +396,28 @@ static uint8_t device_data_out( USBD_HandleTypeDef *pdev, uint8_t epnum )
   }
 
   return USBD_OK;
+}
+
+void pcan_usbd_resume_rx( USBD_HandleTypeDef *pdev )
+{
+  if( !pdev || !pdev->pClassData || ( pdev->dev_state != USBD_STATE_CONFIGURED ) )
+    return;
+
+  if( ( pcanpro_data.ep_rx_paused[CAN_BUS_1] != 0u ) &&
+      ( pcan_can_tx_free_slots( CAN_BUS_1 ) >= PCAN_CAN_TX_BACKPRESSURE_MIN ) )
+  {
+    pcanpro_data.ep_rx_paused[CAN_BUS_1] = 0u;
+    (void)USBD_LL_PrepareReceive( pdev, PCAN_USB_EP_MSGOUT_CH1, pcanpro_data.data1_ep_buffer,
+                                  pcan_bulk_out_rx_len( pdev, sizeof( pcanpro_data.data1_ep_buffer ) ) );
+  }
+
+  if( ( pcanpro_data.ep_rx_paused[CAN_BUS_2] != 0u ) &&
+      ( pcan_can_tx_free_slots( CAN_BUS_2 ) >= PCAN_CAN_TX_BACKPRESSURE_MIN ) )
+  {
+    pcanpro_data.ep_rx_paused[CAN_BUS_2] = 0u;
+    (void)USBD_LL_PrepareReceive( pdev, PCAN_USB_EP_MSGOUT_CH2, pcanpro_data.data2_ep_buffer,
+                                  pcan_bulk_out_rx_len( pdev, sizeof( pcanpro_data.data2_ep_buffer ) ) );
+  }
 }
 
 static uint8_t *device_get_hs_cfg( uint16_t *length )
