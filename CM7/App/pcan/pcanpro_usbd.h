@@ -23,13 +23,18 @@
 #error "Select one of PCAN_PRO_FD, PCAN_FD, PCAN_X6, or PCAN_PRO"
 #endif
 
+#define PCAN_CAN_TX_BACKPRESSURE_MIN  (20U)
+
 struct t_class_data
 {
   int tx_flow_control_in_use;
   uint8_t ep_tx_in_use[16];
+  volatile uint8_t ep_rx_paused[2];
   uint8_t cmd_ep_buffer[PCAN_CMD_PACKET_SIZE];
   uint8_t data1_ep_buffer[PCAN_DATA_PACKET_SIZE];
   uint8_t data2_ep_buffer[PCAN_DATA_PACKET_SIZE];
 };
 
 extern USBD_ClassTypeDef usbd_pcanpro;
+
+void pcan_usbd_resume_rx(USBD_HandleTypeDef *pdev);

@@ -18,8 +18,9 @@ struct t_can_dev
   uint32_t rx_ovfs;
 
   struct t_can_msg tx_fifo[CAN_TX_FIFO_SIZE];
-  uint32_t tx_head;
-  uint32_t tx_tail;
+  volatile uint32_t tx_head;
+  volatile uint32_t tx_tail;
+  uint64_t last_tx_us;
   uint8_t  last_status;
   uint8_t  silent_mode;
   uint8_t  loopback_mode;
@@ -474,10 +475,24 @@ static void pcan_can_flush_tx(int bus)
   while (p_dev->tx_head != p_dev->tx_tail)
   {
     struct t_can_msg *p_msg = &p_dev->tx_fifo[p_dev->tx_tail];
+    if ((p_msg->tx_delay_us != 0U) && (p_dev->last_tx_us != 0U))
+    {
+      uint64_t now_us = pcan_timestamp_us64();
+      if ((now_us - p_dev->last_tx_us) < (uint64_t)p_msg->tx_delay_us)
+      {
+        break;
+      }
+    }
+
     if (can_send_hw(p_dev, p_msg) < 0)
     {
       break;
     }
+
+    uint64_t ts64 = pcan_timestamp_us64();
+    p_dev->last_tx_us = ts64;
+    p_msg->timestamp64 = ts64;
+    p_msg->timestamp = (uint32_t)ts64;
 
     ++p_dev->tx_msgs;
     if (p_dev->tx_isr != NULL)
@@ -487,6 +502,20 @@ static void pcan_can_flush_tx(int bus)
 
     p_dev->tx_tail = (p_dev->tx_tail + 1U) & (CAN_TX_FIFO_SIZE - 1U);
   }
+}
+
+uint32_t pcan_can_tx_free_slots(int bus)
+{
+  if ((bus < 0) || (bus >= CAN_BUS_TOTAL))
+  {
+    return 0U;
+  }
+
+  const struct t_can_dev *p_dev = &can_dev_array[bus];
+  uint32_t head = p_dev->tx_head;
+  uint32_t tail = p_dev->tx_tail;
+  uint32_t used = (head - tail) & (CAN_TX_FIFO_SIZE - 1U);
+  return (CAN_TX_FIFO_SIZE - 1U) - used;
 }
 
 int pcan_can_write(int bus, struct t_can_msg *p_msg)
@@ -579,6 +608,7 @@ int pcan_can_init_ex(int bus, uint32_t bitrate)
   p_dev->force_20ab = 0U;
   p_dev->tx_head = 0U;
   p_dev->tx_tail = 0U;
+  p_dev->last_tx_us = 0U;
   p_dev->last_status = 0U;
 
   return pcan_can_reinit(bus);
@@ -633,6 +663,7 @@ void pcan_can_tx_abort(int bus)
 
   struct t_can_dev *p_dev = &can_dev_array[bus];
   p_dev->tx_tail = p_dev->tx_head;
+  p_dev->last_tx_us = 0U;
 
   if ((p_dev->hfdcan != NULL) && (p_dev->hfdcan->State == HAL_FDCAN_STATE_BUSY))
   {
@@ -791,7 +822,8 @@ static void poll_rx_fifo(int bus, struct t_can_dev *p_dev)
     }
 
     msg.size = fdcan_dlc_to_len(hdr.DataLength);
-    msg.timestamp = pcan_timestamp_us();
+    msg.timestamp64 = pcan_timestamp_us64();
+    msg.timestamp = (uint32_t)msg.timestamp64;
 
     if (p_dev->rx_isr != NULL)
     {
