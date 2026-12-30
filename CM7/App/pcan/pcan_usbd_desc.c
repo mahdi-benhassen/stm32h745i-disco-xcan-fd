@@ -5,8 +5,6 @@
 #include "pcanpro_usbd.h"
 #include "pcan_usbd_desc.h"
 
-#define PCAN_USBD_LANGID_STRING 1033U
-
 #if defined(__ICCARM__)
   #pragma data_alignment=4
 #endif
@@ -65,8 +63,8 @@ __ALIGN_BEGIN static uint8_t pcan_usbd_langid_desc[USB_LEN_LANGID_STR_DESC] __AL
 {
   USB_LEN_LANGID_STR_DESC,
   USB_DESC_TYPE_STRING,
-  LOBYTE(PCAN_USBD_LANGID_STRING),
-  HIBYTE(PCAN_USBD_LANGID_STRING)
+  LOBYTE(PCAN_USB_LANGID),
+  HIBYTE(PCAN_USB_LANGID)
 };
 
 #if defined(__ICCARM__)

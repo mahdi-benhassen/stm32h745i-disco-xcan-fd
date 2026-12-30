@@ -14,6 +14,10 @@
 #define PCAN_USB_PID              0x0011U
 #endif
 
+#ifndef PCAN_USB_LANGID
+#define PCAN_USB_LANGID           1033U
+#endif
+
 #ifndef PCAN_USB_MANUFACTURER_STR
 #define PCAN_USB_MANUFACTURER_STR "XCAN"
 #endif
