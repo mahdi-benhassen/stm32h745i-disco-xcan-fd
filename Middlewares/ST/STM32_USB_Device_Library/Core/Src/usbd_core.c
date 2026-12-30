@@ -567,6 +567,11 @@ USBD_StatusTypeDef USBD_LL_SetupStage(USBD_HandleTypeDef *pdev, uint8_t *psetup)
       ret = USBD_StdEPReq(pdev, &pdev->request);
       break;
 
+    case USB_REQ_RECIPIENT_OTHER:
+      /* PEAK PCAN_USB.sys issues vendor requests with recipient=OTHER (0xC3 / 0x43) */
+      ret = USBD_StdDevReq(pdev, &pdev->request);
+      break;
+
     default:
       ret = USBD_LL_StallEP(pdev, (pdev->request.bmRequest & 0x80U));
       break;
@@ -622,6 +627,10 @@ USBD_StatusTypeDef USBD_LL_DataOutStage(USBD_HandleTypeDef *pdev,
 
           case USB_REQ_RECIPIENT_ENDPOINT:
             idx = USBD_CoreFindEP(pdev, LOBYTE(pdev->request.wIndex));
+            break;
+
+          case USB_REQ_RECIPIENT_OTHER:
+            idx = 0U;
             break;
 
           default:

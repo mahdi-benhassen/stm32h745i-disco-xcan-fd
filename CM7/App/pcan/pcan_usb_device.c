@@ -39,6 +39,7 @@ void pcan_usb_device_init(void)
 void pcan_usb_device_poll(void)
 {
   HAL_PCD_IRQHandler(&hpcd_USB_OTG_FS);
+  pcan_usbd_resume_rx(&h_pcan_usb_device);
 }
 
 uint16_t pcan_usb_frame_number(void)
