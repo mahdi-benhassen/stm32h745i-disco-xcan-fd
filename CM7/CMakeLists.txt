@@ -31,7 +31,7 @@ set(STM32_LINKER_OPTION  )
 
 # Set the project name
 set(CMAKE_PROJECT_NAME PCAN_STM32H745I_CM7)
-project(${CMAKE_PROJECT_NAME})
+project(${CMAKE_PROJECT_NAME} VERSION 1.0.0)
 
 # Create an executable object type
 add_executable(${CMAKE_PROJECT_NAME})
