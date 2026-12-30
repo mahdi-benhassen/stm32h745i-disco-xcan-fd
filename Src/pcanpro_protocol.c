@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdarg.h>
+#include "usbd_ctlreq.h"
 #include "pcanpro_can.h"
 #include "pcan_usbpro_fw.h"
 #include "pcanpro_timestamp.h"
