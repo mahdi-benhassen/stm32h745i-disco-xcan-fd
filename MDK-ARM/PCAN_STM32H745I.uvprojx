@@ -1894,7 +1894,7 @@
             <v6Rtti>0</v6Rtti>
             <VariousControls>
               <MiscControls />
-              <Define>CORE_CM7,USE_HAL_DRIVER,STM32H745xx,USE_PWR_DIRECT_SMPS_SUPPLY,PCAN_PRO_FD=1,INCLUDE_LIN_INTERFACE=1,USB_MODULE_ID=DEVICE_FS</Define>
+              <Define>CORE_CM7,USE_HAL_DRIVER,STM32H745xx,USE_PWR_DIRECT_SMPS_SUPPLY,PCAN_PRO_FD=1,PCAN_CAN_FD_ENABLED=1,INCLUDE_LIN_INTERFACE=0,USB_MODULE_ID=DEVICE_FS</Define>
               <Undefine />
               <IncludePath>../CM7/Core/Inc;../CM7/App/pcan;../CM7/USB_DEVICE/App;../CM7/USB_DEVICE/Target;../Drivers/STM32H7xx_HAL_Driver/Inc;../Drivers/STM32H7xx_HAL_Driver/Inc/Legacy;../Middlewares/ST/STM32_USB_Device_Library/Core/Inc;../Middlewares/ST/STM32_USB_Device_Library/Class/CustomHID/Inc;../Drivers/CMSIS/Device/ST/STM32H7xx/Include;../Drivers/CMSIS/Include</IncludePath>
             </VariousControls>

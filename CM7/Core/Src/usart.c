@@ -21,7 +21,7 @@
 #include "usart.h"
 
 /* USER CODE BEGIN 0 */
-
+#include <stdio.h>
 /* USER CODE END 0 */
 
 UART_HandleTypeDef huart3;
@@ -136,6 +136,19 @@ void HAL_UART_MspDeInit(UART_HandleTypeDef* uartHandle)
 }
 
 /* USER CODE BEGIN 1 */
+int __io_putchar(int ch)
+{
+  uint8_t c = (uint8_t)ch;
+  (void)HAL_UART_Transmit(&huart3, &c, 1U, 10U);
+  return ch;
+}
 
+#if defined(__ARMCC_VERSION)
+int fputc(int ch, FILE *f)
+{
+  (void)f;
+  return __io_putchar(ch);
+}
+#endif
 /* USER CODE END 1 */
 

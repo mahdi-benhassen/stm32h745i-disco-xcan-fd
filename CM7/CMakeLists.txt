@@ -46,7 +46,8 @@ set(CMAKE_CXX_COMPILER_FORCED "true")
 # Add project symbols (macros)
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
     PCAN_PRO_FD=1
-    INCLUDE_LIN_INTERFACE=1
+    PCAN_CAN_FD_ENABLED=1
+    INCLUDE_LIN_INTERFACE=0
     USB_MODULE_ID=DEVICE_FS
 )
 

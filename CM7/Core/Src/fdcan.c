@@ -139,16 +139,23 @@ void HAL_FDCAN_MspInit(FDCAN_HandleTypeDef* fdcanHandle)
 
   /** Initializes the peripherals clock
   */
-    PeriphClkInitStruct.PeriphClockSelection = RCC_PERIPHCLK_FDCAN;
-    PeriphClkInitStruct.FdcanClockSelection = RCC_FDCANCLKSOURCE_PLL;
-    if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInitStruct) != HAL_OK)
-    {
-      Error_Handler();
-    }
-
-    /* FDCAN1 clock enable */
+    /* FDCAN1 clock enable (PLL2Q = 25 MHz / 5 * 120 / 5 = 120 MHz, matching thakurpaudel/PCAN) */
     HAL_RCC_FDCAN_CLK_ENABLED++;
     if(HAL_RCC_FDCAN_CLK_ENABLED==1){
+      PeriphClkInitStruct.PeriphClockSelection = RCC_PERIPHCLK_FDCAN;
+      PeriphClkInitStruct.PLL2.PLL2M = 5;
+      PeriphClkInitStruct.PLL2.PLL2N = 120;
+      PeriphClkInitStruct.PLL2.PLL2P = 2;
+      PeriphClkInitStruct.PLL2.PLL2Q = 5;
+      PeriphClkInitStruct.PLL2.PLL2R = 2;
+      PeriphClkInitStruct.PLL2.PLL2RGE = RCC_PLL2VCIRANGE_2;
+      PeriphClkInitStruct.PLL2.PLL2VCOSEL = RCC_PLL2VCOWIDE;
+      PeriphClkInitStruct.PLL2.PLL2FRACN = 0;
+      PeriphClkInitStruct.FdcanClockSelection = RCC_FDCANCLKSOURCE_PLL2;
+      if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInitStruct) != HAL_OK)
+      {
+        Error_Handler();
+      }
       __HAL_RCC_FDCAN_CLK_ENABLE();
     }
 
@@ -176,16 +183,23 @@ void HAL_FDCAN_MspInit(FDCAN_HandleTypeDef* fdcanHandle)
 
   /** Initializes the peripherals clock
   */
-    PeriphClkInitStruct.PeriphClockSelection = RCC_PERIPHCLK_FDCAN;
-    PeriphClkInitStruct.FdcanClockSelection = RCC_FDCANCLKSOURCE_PLL;
-    if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInitStruct) != HAL_OK)
-    {
-      Error_Handler();
-    }
-
-    /* FDCAN2 clock enable */
+    /* FDCAN2 clock enable (shares PLL2Q = 120 MHz) */
     HAL_RCC_FDCAN_CLK_ENABLED++;
     if(HAL_RCC_FDCAN_CLK_ENABLED==1){
+      PeriphClkInitStruct.PeriphClockSelection = RCC_PERIPHCLK_FDCAN;
+      PeriphClkInitStruct.PLL2.PLL2M = 5;
+      PeriphClkInitStruct.PLL2.PLL2N = 120;
+      PeriphClkInitStruct.PLL2.PLL2P = 2;
+      PeriphClkInitStruct.PLL2.PLL2Q = 5;
+      PeriphClkInitStruct.PLL2.PLL2R = 2;
+      PeriphClkInitStruct.PLL2.PLL2RGE = RCC_PLL2VCIRANGE_2;
+      PeriphClkInitStruct.PLL2.PLL2VCOSEL = RCC_PLL2VCOWIDE;
+      PeriphClkInitStruct.PLL2.PLL2FRACN = 0;
+      PeriphClkInitStruct.FdcanClockSelection = RCC_FDCANCLKSOURCE_PLL2;
+      if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInitStruct) != HAL_OK)
+      {
+        Error_Handler();
+      }
       __HAL_RCC_FDCAN_CLK_ENABLE();
     }
 

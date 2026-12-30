@@ -2,6 +2,7 @@
 #include "usbd_ctlreq.h"
 #include "usbd_conf.h"
 #include "pcan_usb_ids.h"
+#include "pcanpro_usbd.h"
 #include "pcan_usbd_desc.h"
 
 #define PCAN_USBD_LANGID_STRING 1033U
@@ -27,8 +28,8 @@ __ALIGN_BEGIN static uint8_t pcan_usbd_device_desc[USB_LEN_DEV_DESC] __ALIGN_END
   HIBYTE(PCAN_USB_VID),        /* idVendor MSB */
   LOBYTE(PCAN_USB_PID),        /* idProduct LSB */
   HIBYTE(PCAN_USB_PID),        /* idProduct MSB */
-  0x00U,                       /* bcdDevice LSB */
-  0x00U,                       /* bcdDevice MSB */
+  LOBYTE(PCAN_USB_BCD_DEVICE), /* bcdDevice LSB */
+  HIBYTE(PCAN_USB_BCD_DEVICE), /* bcdDevice MSB */
   USBD_IDX_MFC_STR,            /* iManufacturer */
   USBD_IDX_PRODUCT_STR,        /* iProduct */
   0x00U,                       /* iSerialNumber */
