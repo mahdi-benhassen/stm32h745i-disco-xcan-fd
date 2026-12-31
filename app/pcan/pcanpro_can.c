@@ -7,6 +7,7 @@
 #include "pcanpro_timestamp.h"
 #include "pcanpro_protocol.h"
 #include "pcanpro_can.h"
+#include "pcan_timing.h"
 
 #define CAN_TX_FIFO_SIZE  (128U)
 #define CAN_RX_POLL_BATCH (32U)
@@ -124,25 +125,6 @@ static uint8_t dlc_to_len(uint8_t dlc)
     8U, 12U, 16U, 20U, 24U, 32U, 48U, 64U
   };
   return dlc_bytes[dlc & 0x0FU];
-}
-
-static void get_precalculated_nominal(uint32_t bitrate, uint32_t *brp,
-                                      uint32_t *tseg1, uint32_t *tseg2, uint32_t *sjw)
-{
-  switch (bitrate)
-  {
-    case 1000000U: *brp = 1U; *tseg1 = 63U; *tseg2 = 16U; *sjw = 16U; break;
-    case 800000U:  *brp = 1U; *tseg1 = 79U; *tseg2 = 20U; *sjw = 20U; break;
-    default:
-    case 500000U:  *brp = 2U; *tseg1 = 63U; *tseg2 = 16U; *sjw = 16U; break;
-    case 250000U:  *brp = 4U; *tseg1 = 63U; *tseg2 = 16U; *sjw = 16U; break;
-    case 125000U:  *brp = 8U; *tseg1 = 63U; *tseg2 = 16U; *sjw = 16U; break;
-    case 100000U:  *brp = 10U; *tseg1 = 63U; *tseg2 = 16U; *sjw = 16U; break;
-    case 83333U:   *brp = 60U; *tseg1 = 13U; *tseg2 = 2U; *sjw = 2U; break;
-    case 50000U:   *brp = 100U; *tseg1 = 13U; *tseg2 = 2U; *sjw = 2U; break;
-    case 20000U:   *brp = 250U; *tseg1 = 13U; *tseg2 = 2U; *sjw = 2U; break;
-    case 10000U:   *brp = 500U; *tseg1 = 13U; *tseg2 = 2U; *sjw = 2U; break;
-  }
 }
 
 static void get_precalculated_data(uint32_t bitrate, uint32_t *brp,
@@ -286,25 +268,12 @@ static void can_apply_config(struct t_can_dev *dev)
   cfg.all_filters_config.global_filter_config.reject_remote_std_frame = false;
   cfg.all_filters_config.global_filter_config.reject_remote_ext_frame = false;
 
-  if (mcan_init(base, &cfg, dev->clk_hz) != status_success)
+  if (dev->clk_hz != PCAN_FDCAN_CLOCK_HZ || mcan_init(base, &cfg, dev->clk_hz) != status_success)
   {
-    /* Fallback to safe 500k / 2M timing so MCAN3 never stalls in INIT mode */
-    cfg.can_timing.prescaler = 2U;
-    cfg.can_timing.num_seg1 = 63U;
-    cfg.can_timing.num_seg2 = 16U;
-    cfg.can_timing.num_sjw = 16U;
-    cfg.canfd_timing.prescaler = 2U;
-    cfg.canfd_timing.num_seg1 = 15U;
-    cfg.canfd_timing.num_seg2 = 4U;
-    cfg.canfd_timing.num_sjw = 4U;
-    if (cfg.enable_canfd)
-    {
-      cfg.enable_tdc = true;
-      cfg.canfd_timing.enable_tdc = true;
-      cfg.tdc_config.ssp_offset = 32U;
-      cfg.tdc_config.filter_window_length = 0U;
-    }
-    (void)mcan_init(base, &cfg, dev->clk_hz);
+    /* Never transmit at an unrelated bitrate after an initialization failure. */
+    base->CCCR |= MCAN_CCCR_INIT_MASK;
+    dev->bus_active = 0U;
+    ++dev->tx_errs;
   }
 }
 
@@ -356,7 +325,12 @@ int pcan_can_init_ex(int bus, uint32_t bitrate)
   struct t_can_dev *dev = &can_dev_array[bus];
   uint32_t brp = 0U, tseg1 = 0U, tseg2 = 0U, sjw = 0U;
 
-  get_precalculated_nominal(bitrate, &brp, &tseg1, &tseg2, &sjw);
+  struct t_can_bitrate nominal;
+  if (pcan_nominal_preset(bitrate, &nominal) < 0) return -1;
+  brp = nominal.brp;
+  tseg1 = nominal.tseg1;
+  tseg2 = nominal.tseg2;
+  sjw = nominal.sjw;
   dev->nom_timing.brp = (uint16_t)brp;
   dev->nom_timing.tseg1 = (uint16_t)tseg1;
   dev->nom_timing.tseg2 = (uint8_t)tseg2;
@@ -416,11 +390,11 @@ void pcan_can_set_loopback(int bus, uint8_t loopback)
   }
 }
 
-void pcan_can_set_bus_active(int bus, uint16_t mode)
+int pcan_can_set_bus_active(int bus, uint16_t mode)
 {
   if ((bus < 0) || (bus >= CAN_BUS_TOTAL))
   {
-    return;
+    return -1;
   }
 
   struct t_can_dev *dev = &can_dev_array[bus];
@@ -428,6 +402,7 @@ void pcan_can_set_bus_active(int bus, uint16_t mode)
   dev->last_status = 0U;
   pcan_can_tx_abort(bus);
   can_apply_config(dev);
+  return (mode && !dev->bus_active) ? -1 : 0;
 }
 
 void pcan_can_tx_abort(int bus)
@@ -464,8 +439,9 @@ void pcan_can_set_bitrate(int bus, uint32_t bitrate, int is_data_bitrate)
   }
   else
   {
-    get_precalculated_nominal(bitrate, &brp, &tseg1, &tseg2, &sjw);
-    (void)pcan_can_set_nominal_timing(bus, brp, tseg1, tseg2, sjw);
+    struct t_can_bitrate t;
+    if (pcan_nominal_preset(bitrate, &t) == 0)
+      (void)pcan_can_set_nominal_timing(bus, t.brp, t.tseg1, t.tseg2, t.sjw);
   }
 }
 

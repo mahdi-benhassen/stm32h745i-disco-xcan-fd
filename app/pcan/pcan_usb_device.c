@@ -60,7 +60,11 @@
 
 static const uint8_t pcan_device_descriptor[] =
 {
-  USB_DEVICE_DESCRIPTOR_INIT(USB_2_0, 0x00U, 0x00U, 0x00U, PCAN_USB_VID, PCAN_USB_PID, 0x0000U, 0x01U),
+  18U, USB_DESCRIPTOR_TYPE_DEVICE, 0x00U, 0x02U,
+  0U, 0U, 0U, 64U,
+  PCAN_USB_VID & 0xffU, PCAN_USB_VID >> 8U,
+  PCAN_USB_PID & 0xffU, PCAN_USB_PID >> 8U,
+  0U, 0U, 1U, 2U, 0U, 1U /* No serial string at index 3. */
 };
 
 static const uint8_t pcan_device_quality_descriptor[] =

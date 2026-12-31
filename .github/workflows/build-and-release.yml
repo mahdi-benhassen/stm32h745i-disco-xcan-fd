@@ -169,6 +169,11 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Check controller timing and host clock translation
+        run: |
+          gcc -Wall -Wextra -Werror -std=c11 -Iapp/pcan tests/test_timing.c -o /tmp/timing
+          /tmp/timing
+
       - name: Compile and run PCAN_FD host regression tests
         run: |
           gcc -Wall -Wextra -Werror -std=c11 -Itests/stubs -Iapp/pcan tests/test_pcan_fd_protocol.c app/pcan/pcanpro_fd_protocol.c -o /tmp/test_pcan_fd_protocol
@@ -176,7 +181,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, host-tests]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
@@ -199,7 +204,7 @@ jobs:
         run: |
           set -euo pipefail
           prerelease_flag=()
-          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+          if [[ "${GITHUB_REF_NAME#*-v}" == *-* ]]; then
             prerelease_flag+=(--prerelease)
           fi
 
