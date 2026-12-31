@@ -9,7 +9,7 @@ Dual-channel USB-to-CAN-FD adapter firmware for the **STM32H745I-DISCO** board, 
 | **Power & Clock** | `PWR_DIRECT_SMPS_SUPPLY`, `VOS1`, `25 MHz` HSE | `CM7` = `400 MHz`, `HCLK/CM4/TIM2` = `200 MHz`, `PLL1Q` (`FDCAN`) = `80.0 MHz`, `PLL3Q` (`USB`) = `48.0 MHz` |
 | **FDCAN1 (Channel 0)** | `PH13` (TX), `PH14` (RX) | Onboard 5 Mbps transceiver, 1280-word Message RAM offset `0` |
 | **FDCAN2 (Channel 1)** | `PB13` (TX), `PB5` (RX) | Onboard 5 Mbps transceiver, 1280-word Message RAM offset `1280` |
-| **USB OTG FS** | `CN13` (`PA11` DM, `PA12` DP) | Full-Speed `64 B` bulk composite descriptor, polled via `pcan_usb_device_poll()` |
+| **USB OTG FS** | `CN13` (`PA11` DM, `PA12` DP) | Full-Speed `64 B` bulk composite descriptor, CherryUSB DWC2 with `OTG_FS_IRQHandler` |
 | **Timestamp** | `TIM2` (32-bit, `PSC = 200 - 1`) | Free-running `1.0 µs` tick extended to 64-bit timestamps |
 | **LEDs (Active-LOW)** | `LED1` (`PJ2`, Green) / `LED2` (`PI13`, Red) | `LED1` = device status, `LED2` = dual-channel CAN RX/TX activity |
 | **Cortex-M4** | `CM4` idle loop (`__WFI()`) | Required for `DUAL_CORE_BOOT_SYNC_SEQUENCE` (HSEM wakeup) |
@@ -19,11 +19,9 @@ Dual-channel USB-to-CAN-FD adapter firmware for the **STM32H745I-DISCO** board, 
 Configure and build both cores (`CM4` and `CM7`):
 
 ```bash
-cmake --preset Release -S CM4
-cmake --build --preset Release -S CM4 --parallel
-
-cmake --preset Release -S CM7
-cmake --build --preset Release -S CM7 --parallel
+for core in CM4 CM7; do
+  (cd "$core" && cmake --preset Release && cmake --build --preset Release --parallel)
+done
 ```
 
 Outputs (`.elf`, `.hex`, `.bin`, `.map`) are generated in `CM4/build/Release/` and `CM7/build/Release/`.
@@ -39,6 +37,31 @@ Both binaries **must** be programmed so `CM7` and `CM4` complete dual-core HSEM 
 
 This repository ships with open-source default USB identifiers (`VID 0x0483`, `PID 0x0011`, manufacturer `"XCAN"`, product `"XCAN-USB Pro FD"`) isolated in `CM7/App/pcan/pcan_usb_ids.h`. You can customize `PCAN_USB_VID`, `PCAN_USB_PID`, and the descriptor strings locally via `CM7/App/pcan/pcan_usb_ids.h` or CMake `-D` compiler definitions without editing driver sources.
 
+## Checking the transport
+
+CMake and the CM7 target in `MDK-ARM/PCAN_STM32H745I.uvprojx` use the same
+vendored CherryUSB sources. See the [CI commands](.github/workflows/build-and-release.yml)
+for both GCC host tests. They exercise clock conversion, USB descriptor requests,
+control transfers, command padding, split CAN FD records and transmit completion.
+The tests use mocked peripherals. For a bench comparison with v1.0.0, keep the same
+USB port, driver, bus, ECU and echo setting throughout.
+
+1. Reconnect the board and check for two interfaces, 12 bulk endpoints with
+   64-byte packets and no serial string index. The LIN interface is a placeholder.
+2. Use two active nodes at the same nominal bitrate. Verify 250 kbit/s first
+   with 11-bit and 29-bit frames in both directions. Check the bit period on
+   the bus, then repeat across the 16 presets in `tests/test_timing.c`.
+   At 800 kbit/s choose a host clock other than 30 MHz.
+3. Record at least 100 matched 0x7E0 / 0x7E8 pairs. Compare host elapsed times
+   and independent CAN timestamps separately. Report median, 95th percentile,
+   maximum and frame loss. The 5 ms host target requires hardware measurements.
+4. Repeat Classic CAN and CAN FD OpenBLT updates on both channels.
+
+Each CAN IN transfer ends with a four-byte zero record. A single eight-byte
+frame uses 40 bytes on USB. Only full-packet multiples need a terminating ZLP.
+Command collections end at a short packet, ZLP or 512 bytes. After an end
+marker the remaining bytes in that collection are ignored.
+
 ## Attribution
 
-Based on the protocol and firmware architecture of [moonglow/pcan_pro_x](https://github.com/moonglow/pcan_pro_x), ported to STM32CubeH7 HAL `FDCAN` and USB Device Library v2.11 for STM32H745I-DISCO.
+Based on the protocol and firmware architecture of [moonglow/pcan_pro_x](https://github.com/moonglow/pcan_pro_x), ported to STM32CubeH7 HAL `FDCAN` and [CherryUSB](Middlewares/Third_Party/CherryUSB/README.md) for STM32H745I-DISCO.

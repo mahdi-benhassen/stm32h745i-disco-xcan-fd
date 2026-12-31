@@ -1,9 +1,8 @@
 #include <stdint.h>
 #include <string.h>
 #include "stm32h7xx_hal.h"
-#include "usbd_ctlreq.h"
-#include "usbd_ioreq.h"
 #include "pcanpro_can.h"
+#include "pcan_timing.h"
 #include "pcan_usbpro_fw.h"
 #include "pcanfd_usb_fw.h"
 #include "pcanpro_timestamp.h"
@@ -35,7 +34,6 @@ static struct
   uint32_t device_nr;
   uint32_t last_bus_load_update;
   uint32_t last_time_sync;
-  uint32_t last_time_flush;
   uint8_t  can_drv_loaded;
   uint8_t  lin_drv_loaded;
   uint8_t  cal_enabled;
@@ -45,6 +43,7 @@ static struct
   {
     uint8_t   silient;
     uint8_t   bus_active;
+    uint8_t   invalid_timing;
     uint8_t   loopback;
     uint8_t   err_mask;
     uint32_t  channel_nr;
@@ -70,43 +69,25 @@ static struct
   .can[0] =
   {
     .channel_nr = 0xFFFFFFFFU,
-    .can_clock = PCAN_FDCAN_CLOCK_HZ,
+    .can_clock = 80000000U,
     .nominal_qt = 2000U, /* 500 kbps */
     .data_qt = 500U,     /* 2 Mbps */
   },
   .can[1] =
   {
     .channel_nr = 0xFFFFFFFFU,
-    .can_clock = PCAN_FDCAN_CLOCK_HZ,
+    .can_clock = 80000000U,
     .nominal_qt = 2000U,
     .data_qt = 500U,
   },
 };
 
-__ALIGN_BEGIN static uint8_t resp_buffer[2][PCAN_USB_DATA_BUFFER_SIZE] __ALIGN_END;
-__ALIGN_BEGIN static uint8_t data_buffer[PCAN_USB_DATA_BUFFER_SIZE] __ALIGN_END;
-static uint8_t drv_load_packet[16];
-static uint16_t data_pos = 0U;
-__ALIGN_BEGIN static uint8_t tx_reasm_buf[CAN_CHANNEL_MAX][PCAN_TX_REASM_BUFFER_SIZE] __ALIGN_END;
+static uint8_t data_buffer[PCAN_USB_DATA_BUFFER_SIZE] __attribute__((aligned(4)));
+static uint16_t data_pos;
+static uint8_t tx_reasm_buf[CAN_CHANNEL_MAX][PCAN_TX_REASM_BUFFER_SIZE] __attribute__((aligned(4)));
 static uint16_t tx_reasm_len[CAN_CHANNEL_MAX];
-
-static struct t_m2h_fsm resp_fsm[2] =
-{
-  [0] =
-  {
-    .state = 0U,
-    .ep_addr = PCAN_USB_EP_CMDIN,
-    .pdbuf = resp_buffer[0],
-    .dbsize = PCAN_USB_DATA_BUFFER_SIZE,
-  },
-  [1] =
-  {
-    .state = 0U,
-    .ep_addr = PCAN_USB_EP_MSGIN_CH1,
-    .pdbuf = resp_buffer[1],
-    .dbsize = PCAN_USB_DATA_BUFFER_SIZE,
-  },
-};
+static uint16_t cmd_bytes;
+static uint8_t cmd_ended;
 
 static int pcan_protocol_try_flush_data(void)
 {
@@ -115,20 +96,11 @@ static int pcan_protocol_try_flush_data(void)
     return 1;
   }
 
-  uint16_t flush_size = (uint16_t)((data_pos + 4U + 63U) & ~63U);
-  if (flush_size > (uint16_t)sizeof(data_buffer))
-  {
-    flush_size = (uint16_t)sizeof(data_buffer);
-  }
-  if (flush_size > data_pos)
-  {
-    memset(&data_buffer[data_pos], 0, (size_t)(flush_size - data_pos));
-  }
-
-  if (pcan_flush_data(&resp_fsm[1], data_buffer, (int)flush_size) != 0)
+  /* pcan_data_alloc_buffer always reserves the four-byte end marker. */
+  memset(&data_buffer[data_pos], 0, 4U);
+  if (pcan_flush_data(data_buffer, (uint16_t)(data_pos + 4U)))
   {
     data_pos = 0U;
-    pcan_device.last_time_flush = pcan_timestamp_us();
     return 1;
   }
   return 0;
@@ -152,6 +124,7 @@ static void *pcan_data_alloc_buffer(uint16_t type, uint16_t size)
   struct ucan_msg *pmsg = (struct ucan_msg *)&data_buffer[data_pos];
   uint64_t ts = pcan_timestamp_us64();
 
+  memset(pmsg, 0, aligned_size);
   pmsg->size = aligned_size;
   pmsg->type = type;
   pmsg->ts_low = (uint32_t)ts;
@@ -161,154 +134,72 @@ static void *pcan_data_alloc_buffer(uint16_t type, uint16_t size)
   return pmsg;
 }
 
-uint8_t pcan_protocol_device_setup(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef *req)
+int pcan_protocol_info(uint16_t value, uint8_t **data, uint32_t *length)
 {
-  switch (req->bRequest)
+  if (*length == 0U) return -1;
+  switch (value)
   {
-    case USB_VENDOR_REQUEST_INFO:
-      switch (req->wValue)
+    case USB_VENDOR_REQUEST_wVALUE_INFO_BOOTLOADER:
+    {
+      static struct pcan_usbpro_bootloader_info bli =
       {
-        case USB_VENDOR_REQUEST_wVALUE_INFO_BOOTLOADER:
-        {
-          static struct pcan_usbpro_bootloader_info bli =
-          {
-            .ctrl_type = BOOTLOADER_INFO_STRUCT_TYPE,
-            .version = { 2U, 1U, 0U, 0U },
-            .day = 1U,
-            .month = 1U,
-            .year = 26U,
-            .dummy = 0U,
-            .serial_num_high = 0U,
-            .serial_num_low = 1U,
-            .hw_type = 0U,
-            .hw_rev = 0U,
-          };
-
-          if (req->wLength == 0U)
-          {
-            USBD_CtlError(pdev, req);
-            return (uint8_t)USBD_FAIL;
-          }
-
-          bli.serial_num_low = pcan_device.device_nr;
-          uint16_t send_len = MIN(req->wLength, (uint16_t)sizeof(bli));
-          (void)USBD_CtlSendData(pdev, (uint8_t *)&bli, send_len);
-          return (uint8_t)USBD_OK;
-        }
-
-        case USB_VENDOR_REQUEST_wVALUE_INFO_FIRMWARE:
-        {
-          static struct pcan_usbfd_fw_info fwi =
-          {
-            .size_of = (uint16_t)sizeof(struct pcan_usbfd_fw_info),
-            .type = 2U,
-            .hw_type = 1U,
-#if defined(PCAN_X6)
-            .bl_version = { 1U, 1U, 0U },
-            .hw_version = 3U,
-#else
-            .bl_version = { 2U, 1U, 0U },
-            .hw_version = 2U,
-#endif
-            .fw_version = { 3U, 2U, 0U },
-            .dev_id = { 0xFFFFFFFFU, 0xFFFFFFFFU },
-            .ser_no = 0xFFFFFFFFU,
-            .flags = 0x00000000U,
-            .unk =
-            {
-              0x01U, /* cmd_out */
-              0x81U, /* cmd_in */
-              0x02U, /* write ch1 */
-              0x03U, /* write ch2 */
-              0x82U, /* read */
-              0x00U,
-              0x00U,
-              0x00U
-            }
-          };
-
-          if (req->wLength == 0U)
-          {
-            USBD_CtlError(pdev, req);
-            return (uint8_t)USBD_FAIL;
-          }
-
-          uint16_t send_len = MIN(req->wLength, (uint16_t)sizeof(fwi));
-          fwi.size_of = send_len;
-          fwi.dev_id[0] = pcan_device.can[0].channel_nr;
-          fwi.dev_id[1] = pcan_device.can[1].channel_nr;
-          fwi.ser_no = pcan_device.device_nr;
-          (void)USBD_CtlSendData(pdev, (uint8_t *)&fwi, send_len);
-          return (uint8_t)USBD_OK;
-        }
-        default:
-          USBD_CtlError(pdev, req);
-          return (uint8_t)USBD_FAIL;
-      }
-
-    case USB_VENDOR_REQUEST_FKT:
-      switch (req->wValue)
+        .ctrl_type = BOOTLOADER_INFO_STRUCT_TYPE,
+        .version = { 2U, 1U, 0U, 0U },
+        .day = 1U, .month = 1U, .year = 26U,
+      };
+      bli.serial_num_low = pcan_device.device_nr;
+      if (*length > sizeof(bli)) *length = sizeof(bli);
+      *data = (uint8_t *)&bli;
+      return 0;
+    }
+    case USB_VENDOR_REQUEST_wVALUE_INFO_FIRMWARE:
+    {
+      static struct pcan_usbfd_fw_info fwi =
       {
-        case USB_VENDOR_REQUEST_wVALUE_SETFKT_BOOT:
-          USBD_CtlError(pdev, req);
-          return (uint8_t)USBD_FAIL;
-
-        case USB_VENDOR_REQUEST_wVALUE_SETFKT_INTERFACE_DRIVER_LOADED:
-        {
-          uint16_t rx_len = MIN(req->wLength, (uint16_t)sizeof(drv_load_packet));
-          memset(drv_load_packet, 0, sizeof(drv_load_packet));
-          if (rx_len > 0U)
-          {
-            (void)USBD_CtlPrepareRx(pdev, drv_load_packet, rx_len);
-          }
-          else if ((req->bmRequest & 0x1FU) != USB_REQ_RECIPIENT_INTERFACE)
-          {
-            (void)USBD_CtlSendStatus(pdev);
-          }
-          return (uint8_t)USBD_OK;
-        }
-
-        default:
-          USBD_CtlError(pdev, req);
-          return (uint8_t)USBD_FAIL;
-      }
-
-    case USB_VENDOR_REQUEST_ZERO:
-      if (req->wLength == 0U)
-      {
-        if ((req->bmRequest & 0x1FU) != USB_REQ_RECIPIENT_INTERFACE)
-        {
-          (void)USBD_CtlSendStatus(pdev);
-        }
-        return (uint8_t)USBD_OK;
-      }
-      USBD_CtlError(pdev, req);
-      return (uint8_t)USBD_FAIL;
-
+        .type = 2U, .hw_type = 1U,
+        .bl_version = { 2U, 1U, 0U }, .hw_version = 2U,
+        .fw_version = { 3U, 2U, 0U },
+        .unk = { PCAN_USB_EP_CMDOUT, PCAN_USB_EP_CMDIN, PCAN_USB_EP_MSGOUT_CH1,
+                 PCAN_USB_EP_MSGOUT_CH2, PCAN_USB_EP_MSGIN_CH1 }
+      };
+      if (*length > sizeof(fwi)) *length = sizeof(fwi);
+      fwi.size_of = (uint16_t)*length;
+      fwi.dev_id[0] = pcan_device.can[0].channel_nr;
+      fwi.dev_id[1] = pcan_device.can[1].channel_nr;
+      fwi.ser_no = pcan_device.device_nr;
+      *data = (uint8_t *)&fwi;
+      return 0;
+    }
     default:
-      USBD_CtlError(pdev, req);
-      return (uint8_t)USBD_FAIL;
+      return -1;
   }
 }
 
-void pcan_ep0_receive(void)
+void pcan_protocol_driver_state(uint8_t interface, uint8_t loaded)
 {
-  if (drv_load_packet[0] == 0U)
+  if (interface == 0U)
   {
-    (void)pcan_flush_ep(PCAN_USB_EP_MSGIN_CH1);
-    (void)pcan_flush_ep(PCAN_USB_EP_CMDIN);
-    resp_fsm[0].state = 0U;
-    resp_fsm[1].state = 0U;
     data_pos = 0U;
+    cmd_bytes = 0U;
+    cmd_ended = 0U;
     memset(tx_reasm_len, 0, sizeof(tx_reasm_len));
-    pcan_device.can_drv_loaded = drv_load_packet[1];
-    pcan_led_set_mode(LED_STAT,
-                      (pcan_device.can_drv_loaded != 0U) ? LED_MODE_BLINK_SLOW : LED_MODE_BLINK_FAST,
-                      0xFFFFFFFFU);
+    pcan_device.can_drv_loaded = loaded;
+    pcan_led_set_mode(LED_STAT, loaded ? LED_MODE_BLINK_SLOW : LED_MODE_BLINK_FAST, 0xFFFFFFFFU);
+    if (!loaded)
+    {
+      for (int i = 0; i < CAN_BUS_TOTAL; ++i)
+      {
+        (void)pcan_can_set_bus_active(i, 0U);
+        pcan_device.can[i].bus_active = 0U;
+        pcan_device.can[i].pending_tx_delay_us = 0U;
+        pcan_device.can[i].invalid_timing = 0U;
+        pcan_device.can[i].can_clock = 80000000U;
+      }
+    }
   }
   else
   {
-    pcan_device.lin_drv_loaded = drv_load_packet[1];
+    pcan_device.lin_drv_loaded = loaded;
   }
 }
 
@@ -403,10 +294,7 @@ static int pcan_protocol_rx_frame(uint8_t channel, struct t_can_msg *pmsg)
   {
     memcpy(pcan_msg->d, pmsg->data, payload_len);
   }
-  if (pcan_device.fast_fwd != 0U)
-  {
-    (void)pcan_protocol_try_flush_data();
-  }
+  (void)pcan_protocol_try_flush_data();
   return 0;
 }
 
@@ -543,56 +431,21 @@ static int pcan_protocol_set_baudrate(uint8_t channel, const struct t_can_bitrat
     return -1;
   }
 
-  uint32_t clk = pcan_device.can[channel].can_clock;
-  uint32_t total_tq = 1U + (uint32_t)pcur->tseg1 + (uint32_t)pcur->tseg2;
-  if ((pcur->brp == 0U) || (total_tq <= 1U) || (clk == 0U))
-  {
+  struct t_can_bitrate hw;
+  const int data = pdata_bitrate != NULL;
+  if (pcan_map_timing(pcan_device.can[channel].can_clock, pcur, data, &hw) < 0)
     return -1;
-  }
 
-  uint32_t bitrate = (clk / pcur->brp) / total_tq;
-  if (bitrate == 0U)
-  {
-    return -1;
-  }
+  const int rc = data
+      ? pcan_can_set_data_timing(channel, hw.brp, hw.tseg1, hw.tseg2, hw.sjw)
+      : pcan_can_set_nominal_timing(channel, hw.brp, hw.tseg1, hw.tseg2, hw.sjw);
+  if (rc < 0) return rc;
 
-  int is_data = (pdata_bitrate != NULL) ? 1 : 0;
-
-  if ((PCAN_FDCAN_CLOCK_HZ % clk) == 0U)
-  {
-    uint32_t scale = PCAN_FDCAN_CLOCK_HZ / clk;
-    uint32_t hw_brp = (uint32_t)pcur->brp * scale;
-    uint32_t max_brp = (is_data != 0) ? 32U : 512U;
-
-    if (hw_brp <= max_brp)
-    {
-      int rc = (is_data != 0)
-                   ? pcan_can_set_data_timing(channel, hw_brp, pcur->tseg1, pcur->tseg2, pcur->sjw)
-                   : pcan_can_set_nominal_timing(channel, hw_brp, pcur->tseg1, pcur->tseg2, pcur->sjw);
-      if (rc < 0)
-      {
-        return rc;
-      }
-    }
-    else
-    {
-      pcan_can_set_bitrate(channel, bitrate, is_data);
-    }
-  }
+  uint32_t bit_ns = (uint32_t)((uint64_t)pcan_cycles(&hw) * 1000000000U / PCAN_FDCAN_CLOCK_HZ);
+  if (data)
+    pcan_device.can[channel].data_qt = bit_ns;
   else
-  {
-    pcan_can_set_bitrate(channel, bitrate, is_data);
-  }
-
-  if (is_data != 0)
-  {
-    pcan_device.can[channel].data_qt = 1000000000U / bitrate;
-  }
-  else
-  {
-    pcan_device.can[channel].nominal_qt = 1000000000U / bitrate;
-  }
-
+    pcan_device.can[channel].nominal_qt = bit_ns;
   return 0;
 }
 
@@ -624,27 +477,18 @@ static void pcan_protocol_process_cmd(const uint8_t *ptr, uint16_t size)
         break;
 
       case UCAN_CMD_NORMAL_MODE:
-        if (channel < CAN_CHANNEL_MAX)
-        {
-          if (pcan_device.can[channel].silient != 0U)
-          {
-            pcan_can_set_silent(channel, 0U);
-            pcan_device.can[channel].silient = 0U;
-          }
-          pcan_device.can[channel].bus_active = 1U;
-          pcan_can_set_bus_active(channel, 1U);
-          pcan_protocol_send_status(channel, 0U);
-        }
-        break;
-
       case UCAN_CMD_LISTEN_ONLY_MODE:
         if (channel < CAN_CHANNEL_MAX)
         {
-          pcan_can_set_silent(channel, 1U);
-          pcan_can_set_bus_active(channel, 1U);
-          pcan_device.can[channel].silient = 1U;
-          pcan_device.can[channel].bus_active = 1U;
-          pcan_protocol_send_status(channel, 0U);
+          uint8_t silent = (opcode == UCAN_CMD_LISTEN_ONLY_MODE);
+          uint8_t invalid = pcan_device.can[channel].invalid_timing;
+          if (pcan_device.can[channel].opt_mask & UCAN_OPTION_20AB_MODE)
+            invalid &= 1U; /* Classic CAN does not use the data phase. */
+          pcan_can_set_silent(channel, silent);
+          pcan_device.can[channel].silient = silent;
+          int rc = pcan_can_set_bus_active(channel, invalid ? 0U : 1U);
+          pcan_device.can[channel].bus_active = (!invalid && rc == 0);
+          pcan_protocol_send_status(channel, pcan_device.can[channel].bus_active ? 0U : 0x08U);
         }
         break;
 
@@ -661,7 +505,10 @@ static void pcan_protocol_process_cmd(const uint8_t *ptr, uint16_t size)
           br.tseg2 = (uint8_t)(((uint32_t)timing.tseg2 & (uint32_t)UCAN_TSLOW_TSEG2_MASK) + 1U);
           br.sjw = (uint8_t)(((uint32_t)timing.sjw_t & (uint32_t)UCAN_TSLOW_SJW_MASK) + 1U);
 
-          (void)pcan_protocol_set_baudrate(channel, &br, NULL);
+          if (pcan_protocol_set_baudrate(channel, &br, NULL) < 0)
+            pcan_device.can[channel].invalid_timing |= 1U;
+          else
+            pcan_device.can[channel].invalid_timing &= (uint8_t)~1U;
         }
         break;
 
@@ -678,16 +525,16 @@ static void pcan_protocol_process_cmd(const uint8_t *ptr, uint16_t size)
           br.tseg2 = (uint8_t)(((uint32_t)timing.tseg2 & (uint32_t)UCAN_TFAST_TSEG2_MASK) + 1U);
           br.sjw = (uint8_t)(((uint32_t)timing.sjw & (uint32_t)UCAN_TFAST_SJW_MASK) + 1U);
 
-          (void)pcan_protocol_set_baudrate(channel, NULL, &br);
+          if (pcan_protocol_set_baudrate(channel, NULL, &br) < 0)
+            pcan_device.can[channel].invalid_timing |= 2U;
+          else
+            pcan_device.can[channel].invalid_timing &= (uint8_t)~2U;
         }
         break;
 
       case UCAN_CMD_SET_STD_FILTER:
       case UCAN_CMD_FILTER_STD:
-        if (channel < CAN_CHANNEL_MAX)
-        {
-          (void)pcan_can_set_filter_mask(channel, 0, 0, 0U, 0U);
-        }
+        /* No hardware filter slots. Both global filters route to FIFO0. */
         break;
 
       case UCAN_CMD_TX_ABORT:
@@ -815,6 +662,7 @@ static void pcan_protocol_process_cmd(const uint8_t *ptr, uint16_t size)
         break;
 
       case UCAN_CMD_END_OF_COLLECTION:
+        cmd_ended = 1U;
         return;
 
       case UCAN_CMD_RX_BARRIER:
@@ -849,7 +697,21 @@ void pcan_protocol_process_data(uint8_t ep, uint8_t *ptr, uint16_t size)
 
   if (ep == PCAN_USB_EP_CMDOUT)
   {
-    pcan_protocol_process_cmd(ptr, size);
+    /* Commands are 8 bytes, so none straddle a 64-byte FS packet.
+     * Execute each packet immediately. Ignore padding after EOC until
+     * a short packet (including a ZLP) or the 512-byte collection limit. */
+    if (!cmd_ended && size <= PCAN_CMD_PACKET_SIZE - cmd_bytes &&
+        (size % sizeof(struct ucan_command)) == 0U)
+      pcan_protocol_process_cmd(ptr, size);
+    if (size < PCAN_FS_MAX_BULK_PACKET_SIZE || size >= PCAN_CMD_PACKET_SIZE - cmd_bytes)
+    {
+      cmd_bytes = 0U;
+      cmd_ended = 0U;
+    }
+    else
+    {
+      cmd_bytes += size;
+    }
     return;
   }
 
@@ -965,9 +827,7 @@ void pcan_protocol_init(void)
   memset(tx_reasm_len, 0, sizeof(tx_reasm_len));
 
   (void)pcan_can_init_ex(CAN_BUS_1, 500000U);
-  (void)pcan_can_set_filter_mask(CAN_BUS_1, 0, 0, 0U, 0U);
   (void)pcan_can_init_ex(CAN_BUS_2, 500000U);
-  (void)pcan_can_set_filter_mask(CAN_BUS_2, 0, 0, 0U, 0U);
 
   pcan_can_set_iso_mode(CAN_BUS_1, 0U);
   pcan_can_set_iso_mode(CAN_BUS_2, 0U);

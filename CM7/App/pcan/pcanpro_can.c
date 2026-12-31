@@ -2,6 +2,7 @@
 #include "fdcan.h"
 #include "pcanpro_timestamp.h"
 #include "pcanpro_can.h"
+#include "pcan_timing.h"
 
 #define CAN_TX_FIFO_SIZE  (128U)
 #define CAN_RX_POLL_BATCH (16U)
@@ -108,70 +109,6 @@ static uint8_t fdcan_dlc_to_len(uint32_t dlc)
   return 64U;
 }
 
-static void get_precalculated_nominal(uint32_t bitrate, uint32_t *brp,
-                                      uint32_t *tseg1, uint32_t *tseg2, uint32_t *sjw)
-{
-  /* 80 MHz FDCAN kernel clock: 87.5% SP (16 TQ) for <= 500k, 80% SP (10 TQ) for 800k/1M */
-  switch (bitrate)
-  {
-    case 1000000U:
-      *brp = 8U;
-      *tseg1 = 7U;
-      *tseg2 = 2U;
-      *sjw = 2U;
-      break;
-    case 800000U:
-      *brp = 10U;
-      *tseg1 = 7U;
-      *tseg2 = 2U;
-      *sjw = 2U;
-      break;
-    default:
-    case 500000U:
-      *brp = 10U;
-      *tseg1 = 13U;
-      *tseg2 = 2U;
-      *sjw = 2U;
-      break;
-    case 250000U:
-      *brp = 20U;
-      *tseg1 = 13U;
-      *tseg2 = 2U;
-      *sjw = 2U;
-      break;
-    case 125000U:
-      *brp = 40U;
-      *tseg1 = 13U;
-      *tseg2 = 2U;
-      *sjw = 2U;
-      break;
-    case 100000U:
-      *brp = 50U;
-      *tseg1 = 13U;
-      *tseg2 = 2U;
-      *sjw = 2U;
-      break;
-    case 50000U:
-      *brp = 100U;
-      *tseg1 = 13U;
-      *tseg2 = 2U;
-      *sjw = 2U;
-      break;
-    case 20000U:
-      *brp = 250U;
-      *tseg1 = 13U;
-      *tseg2 = 2U;
-      *sjw = 2U;
-      break;
-    case 10000U:
-      *brp = 500U;
-      *tseg1 = 13U;
-      *tseg2 = 2U;
-      *sjw = 2U;
-      break;
-  }
-}
-
 static void get_precalculated_data(uint32_t bitrate, uint32_t *brp,
                                    uint32_t *tseg1, uint32_t *tseg2, uint32_t *sjw)
 {
@@ -212,6 +149,8 @@ static void get_precalculated_data(uint32_t bitrate, uint32_t *brp,
   }
 }
 
+/* Called once on transition to normal or listen-only mode. HAL_FDCAN_Init
+ * clears this instance's allocated message RAM, leaving the other bus live. */
 static int pcan_can_reinit(int bus)
 {
   if ((bus < 0) || (bus >= CAN_BUS_TOTAL))
@@ -228,7 +167,7 @@ static int pcan_can_reinit(int bus)
 
   if (hfdcan->State == HAL_FDCAN_STATE_BUSY)
   {
-    (void)HAL_FDCAN_Stop(hfdcan);
+    if (HAL_FDCAN_Stop(hfdcan) != HAL_OK) return -1;
   }
 
   if (p_dev->silent_mode != 0U)
@@ -586,7 +525,12 @@ int pcan_can_init_ex(int bus, uint32_t bitrate)
   }
 
   uint32_t brp, tseg1, tseg2, sjw;
-  get_precalculated_nominal(bitrate, &brp, &tseg1, &tseg2, &sjw);
+  struct t_can_bitrate nominal;
+  if (pcan_nominal_preset(bitrate, &nominal) < 0) return -1;
+  brp = nominal.brp;
+  tseg1 = nominal.tseg1;
+  tseg2 = nominal.tseg2;
+  sjw = nominal.sjw;
 
   hfdcan->Init.AutoRetransmission = ENABLE;
   hfdcan->Init.TransmitPause = DISABLE;
@@ -611,7 +555,7 @@ int pcan_can_init_ex(int bus, uint32_t bitrate)
   p_dev->last_tx_us = 0U;
   p_dev->last_status = 0U;
 
-  return pcan_can_reinit(bus);
+  return 0;
 }
 
 void pcan_can_set_silent(int bus, uint8_t silent_mode)
@@ -621,7 +565,6 @@ void pcan_can_set_silent(int bus, uint8_t silent_mode)
     return;
   }
   can_dev_array[bus].silent_mode = (silent_mode != 0U) ? 1U : 0U;
-  (void)pcan_can_reinit(bus);
 }
 
 void pcan_can_set_iso_mode(int bus, uint8_t iso_mode)
@@ -631,7 +574,6 @@ void pcan_can_set_iso_mode(int bus, uint8_t iso_mode)
     return;
   }
   can_dev_array[bus].iso_mode = (iso_mode != 0U) ? 1U : 0U;
-  (void)pcan_can_reinit(bus);
 }
 
 void pcan_can_set_20ab_mode(int bus, uint8_t force_classic)
@@ -641,7 +583,6 @@ void pcan_can_set_20ab_mode(int bus, uint8_t force_classic)
     return;
   }
   can_dev_array[bus].force_20ab = (force_classic != 0U) ? 1U : 0U;
-  (void)pcan_can_reinit(bus);
 }
 
 void pcan_can_set_loopback(int bus, uint8_t loopback)
@@ -651,7 +592,6 @@ void pcan_can_set_loopback(int bus, uint8_t loopback)
     return;
   }
   can_dev_array[bus].loopback_mode = (loopback != 0U) ? 1U : 0U;
-  (void)pcan_can_reinit(bus);
 }
 
 void pcan_can_tx_abort(int bus)
@@ -671,18 +611,29 @@ void pcan_can_tx_abort(int bus)
   }
 }
 
-void pcan_can_set_bus_active(int bus, uint16_t mode)
+int pcan_can_set_bus_active(int bus, uint16_t mode)
 {
   if ((bus < 0) || (bus >= CAN_BUS_TOTAL))
   {
-    return;
+    return -1;
   }
 
   struct t_can_dev *p_dev = &can_dev_array[bus];
   p_dev->bus_active = (mode != 0U) ? 1U : 0U;
   pcan_can_tx_abort(bus);
   p_dev->last_status = 0U;
-  (void)pcan_can_reinit(bus);
+  if (mode == 0U)
+  {
+    if (p_dev->hfdcan->State == HAL_FDCAN_STATE_BUSY &&
+        HAL_FDCAN_Stop(p_dev->hfdcan) != HAL_OK) return -1;
+    return 0;
+  }
+  if (pcan_can_reinit(bus) < 0)
+  {
+    p_dev->bus_active = 0U;
+    return -1;
+  }
+  return 0;
 }
 
 int pcan_can_set_nominal_timing(int bus, uint32_t brp, uint32_t tseg1, uint32_t tseg2, uint32_t sjw)
@@ -708,7 +659,7 @@ int pcan_can_set_nominal_timing(int bus, uint32_t brp, uint32_t tseg1, uint32_t 
   hfdcan->Init.NominalTimeSeg2 = tseg2;
   hfdcan->Init.NominalSyncJumpWidth = sjw;
 
-  return pcan_can_reinit(bus);
+  return 0;
 }
 
 int pcan_can_set_data_timing(int bus, uint32_t brp, uint32_t tseg1, uint32_t tseg2, uint32_t sjw)
@@ -734,7 +685,7 @@ int pcan_can_set_data_timing(int bus, uint32_t brp, uint32_t tseg1, uint32_t tse
   hfdcan->Init.DataTimeSeg2 = tseg2;
   hfdcan->Init.DataSyncJumpWidth = sjw;
 
-  return pcan_can_reinit(bus);
+  return 0;
 }
 
 void pcan_can_set_bitrate(int bus, uint32_t bitrate, int is_data_bitrate)
@@ -753,8 +704,9 @@ void pcan_can_set_bitrate(int bus, uint32_t bitrate, int is_data_bitrate)
   }
   else
   {
-    get_precalculated_nominal(bitrate, &brp, &tseg1, &tseg2, &sjw);
-    (void)pcan_can_set_nominal_timing(bus, brp, tseg1, tseg2, sjw);
+    struct t_can_bitrate t;
+    if (pcan_nominal_preset(bitrate, &t) == 0)
+      (void)pcan_can_set_nominal_timing(bus, t.brp, t.tseg1, t.tseg2, t.sjw);
   }
 }
 

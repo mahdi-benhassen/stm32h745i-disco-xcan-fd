@@ -31,7 +31,7 @@ set(STM32_LINKER_OPTION  )
 
 # Set the project name
 set(CMAKE_PROJECT_NAME PCAN_STM32H745I_CM7)
-project(${CMAKE_PROJECT_NAME} VERSION 1.0.0)
+project(${CMAKE_PROJECT_NAME} VERSION 1.1.0)
 
 # Create an executable object type
 add_executable(${CMAKE_PROJECT_NAME})
@@ -47,22 +47,27 @@ set(CMAKE_CXX_COMPILER_FORCED "true")
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
     PCAN_PRO_FD=1
     INCLUDE_LIN_INTERFACE=1
-    USB_MODULE_ID=DEVICE_FS
 )
 
 # Enable CMake support for ASM and C languages
 enable_language(C ASM)
 
+set(CHERRY_USB ${CMAKE_CURRENT_SOURCE_DIR}/../Middlewares/Third_Party/CherryUSB)
+
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/App/pcan
+    ${CHERRY_USB}/common
+    ${CHERRY_USB}/core
+    ${CHERRY_USB}/port/dwc2
 )
 
 # Add sources to executable
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/App/pcan/pcan_usb_device.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/App/pcan/pcan_usbd_desc.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/App/pcan/pcanpro_usbd.c
+    ${CHERRY_USB}/core/usbd_core.c
+    ${CHERRY_USB}/port/dwc2/usb_dc_dwc2.c
+    ${CHERRY_USB}/port/dwc2/usb_glue_st.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/pcan/pcanpro_can.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/pcan/pcanpro_fd_protocol.c
     ${CMAKE_CURRENT_SOURCE_DIR}/App/pcan/pcanpro_timestamp.c

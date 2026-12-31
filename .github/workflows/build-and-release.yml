@@ -26,6 +26,19 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Check controller timing and host clock translation
+        run: |
+          gcc -Wall -Wextra -Werror -std=c11 -ICM7/App/pcan tests/test_timing.c -o /tmp/timing
+          /tmp/timing
+
+      - name: Check USB enumeration, FS framing and CAN FD transport
+        run: |
+          gcc -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter \
+            -Itests/stubs -ICM7/App/pcan -IMiddlewares/Third_Party/CherryUSB/common -IMiddlewares/Third_Party/CherryUSB/core \
+            tests/test_usb.c CM7/App/pcan/pcan_usb_device.c CM7/App/pcan/pcanpro_fd_protocol.c \
+            Middlewares/Third_Party/CherryUSB/core/usbd_core.c -o /tmp/usbtest
+          /tmp/usbtest
+
       - name: Install ARM GCC toolchain and Ninja
         run: |
           sudo apt-get update
