@@ -65,7 +65,7 @@ void pcan_can_set_silent(int bus, uint8_t silent_mode);
 void pcan_can_set_iso_mode(int bus, uint8_t iso_mode);
 void pcan_can_set_20ab_mode(int bus, uint8_t force_classic);
 void pcan_can_set_loopback(int bus, uint8_t loopback);
-void pcan_can_set_bus_active(int bus, uint16_t mode);
+int pcan_can_set_bus_active(int bus, uint16_t mode);
 void pcan_can_tx_abort(int bus);
 uint32_t pcan_can_tx_free_slots(int bus);
 void pcan_can_set_bitrate(int bus, uint32_t bitrate, int is_data_bitrate);
