@@ -88,3 +88,38 @@ jobs:
           gcc -c -Wall -Wextra -Werror -Wno-unused-parameter -Wno-missing-field-initializers -Wno-implicit-fallthrough -std=c11 -DPCAN_FD=1 -DSTM32F407ZGT6_BOARD -Itests/stubs -ISrc Src/pcanpro_can.c -o /tmp/f4_can.o
           gcc -Wall -Wextra -Werror -std=c11 -DPCAN_FD=1 -DSTM32F407ZGT6_BOARD -Itests/stubs -ISrc tests/test_pcan_fd_protocol.c /tmp/f4_fd.o /tmp/f4_can.o -o /tmp/test_pcan_fd_protocol
           /tmp/test_pcan_fd_protocol
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-firmware, host-tests]
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'stm32f407-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download packaged firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: stm32f407-pcan-firmware
+          path: dist
+
+      - name: Verify release checksums
+        working-directory: dist
+        run: sha256sum --check SHA256SUMS
+
+      - name: Publish tagged release and firmware assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --verify-tag \
+              --title "${GITHUB_REF_NAME}" \
+              --generate-notes
+
+          fi
