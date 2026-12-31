@@ -2,6 +2,7 @@
 #include "at32f45x.h"
 #include "pcanpro_timestamp.h"
 #include "pcanpro_can.h"
+#include "pcan_timing.h"
 
 #define CAN_TX_FIFO_SIZE  (128U)
 #define CAN_RX_POLL_BATCH (16U)
@@ -27,6 +28,7 @@ struct t_can_dev
   uint8_t  iso_mode;
   uint8_t  force_20ab;
   uint8_t  bus_active;
+  uint8_t  brs_ok;
   uint8_t  is_physical;
 
   struct t_can_bitrate nom_timing;
@@ -121,76 +123,6 @@ static uint8_t can_dlc_to_len(can_data_length_type dlc)
   return dlc_bytes[idx];
 }
 
-static void get_precalculated_nominal(uint32_t bitrate, uint32_t *brp,
-                                      uint32_t *tseg1, uint32_t *tseg2, uint32_t *sjw)
-{
-  /* 160 MHz CAN_PCLK nominal bit timings (2x 80 MHz reference) */
-  switch (bitrate)
-  {
-    case 1000000U:
-      *brp = 2U;
-      *tseg1 = 63U;
-      *tseg2 = 16U;
-      *sjw = 16U;
-      break;
-    case 800000U:
-      *brp = 2U;
-      *tseg1 = 79U;
-      *tseg2 = 20U;
-      *sjw = 20U;
-      break;
-    default:
-    case 500000U:
-      *brp = 4U;
-      *tseg1 = 63U;
-      *tseg2 = 16U;
-      *sjw = 16U;
-      break;
-    case 250000U:
-      *brp = 8U;
-      *tseg1 = 63U;
-      *tseg2 = 16U;
-      *sjw = 16U;
-      break;
-    case 125000U:
-      *brp = 16U;
-      *tseg1 = 63U;
-      *tseg2 = 16U;
-      *sjw = 16U;
-      break;
-    case 100000U:
-      *brp = 20U;
-      *tseg1 = 63U;
-      *tseg2 = 16U;
-      *sjw = 16U;
-      break;
-    case 83333U:
-      *brp = 120U;
-      *tseg1 = 13U;
-      *tseg2 = 2U;
-      *sjw = 2U;
-      break;
-    case 50000U:
-      *brp = 200U;
-      *tseg1 = 13U;
-      *tseg2 = 2U;
-      *sjw = 2U;
-      break;
-    case 20000U:
-      *brp = 500U;
-      *tseg1 = 13U;
-      *tseg2 = 2U;
-      *sjw = 2U;
-      break;
-    case 10000U:
-      *brp = 500U;
-      *tseg1 = 27U;
-      *tseg2 = 4U;
-      *sjw = 4U;
-      break;
-  }
-}
-
 static void get_precalculated_data(uint32_t bitrate, uint32_t *brp,
                                    uint32_t *tseg1, uint32_t *tseg2, uint32_t *sjw)
 {
@@ -245,7 +177,6 @@ static void can1_gpio_and_clock_init(void)
   crm_periph_clock_enable(CRM_GPIOB_PERIPH_CLOCK, TRUE);
   crm_periph_clock_enable(CRM_GPIOD_PERIPH_CLOCK, TRUE);
   crm_periph_clock_enable(CRM_CAN1_PERIPH_CLOCK, TRUE);
-  crm_can_clock_select(CRM_CAN1, CRM_CAN_CLOCK_SOURCE_PCLK);
 
   gpio_default_para_init(&gpio_init_struct);
 
@@ -279,7 +210,6 @@ static void can2_gpio_and_clock_init(void)
 
   crm_periph_clock_enable(CRM_GPIOB_PERIPH_CLOCK, TRUE);
   crm_periph_clock_enable(CRM_CAN2_PERIPH_CLOCK, TRUE);
-  crm_can_clock_select(CRM_CAN2, CRM_CAN_CLOCK_SOURCE_PCLK);
 
   gpio_default_para_init(&gpio_init_struct);
   gpio_init_struct.gpio_drive_strength = GPIO_DRIVE_STRENGTH_STRONGER;
@@ -299,15 +229,11 @@ static void can2_gpio_and_clock_init(void)
   gpio_pin_mux_config(GPIOB, GPIO_PINS_SOURCE13, GPIO_MUX_9);
 }
 
-static void scale_timing_for_div(const struct t_can_bitrate *src, uint32_t div,
+static void scale_timing(const struct t_can_bitrate *src, uint32_t target_tq,
                                  uint32_t max_bts1, uint32_t max_bts2,
                                  uint32_t *out_bts1, uint32_t *out_bts2, uint32_t *out_sjw)
 {
   uint32_t src_tq = 1U + (uint32_t)src->tseg1 + (uint32_t)src->tseg2;
-  uint32_t total_cycles = (uint32_t)src->brp * src_tq;
-  uint32_t target_tq = (total_cycles + (div / 2U)) / div;
-  target_tq = clamp_u32(target_tq, 3U, max_bts1 + max_bts2);
-
   /* Preserve nominal sample point (1 + tseg1) / src_tq */
   uint32_t bts1 = ((target_tq * (1U + (uint32_t)src->tseg1)) + (src_tq / 2U)) / src_tq;
   bts1 = clamp_u32(bts1, 2U, max_bts1);
@@ -322,7 +248,7 @@ static void scale_timing_for_div(const struct t_can_bitrate *src, uint32_t div,
     bts1 = clamp_u32(target_tq - bts2, 2U, max_bts1);
   }
 
-  uint32_t sjw = (((uint32_t)src->sjw * (uint32_t)src->brp) + (div / 2U)) / div;
+  uint32_t sjw = (src->sjw * target_tq + src_tq / 2U) / src_tq;
   sjw = clamp_u32(sjw, 1U, bts2);
 
   *out_bts1 = bts1;
@@ -349,72 +275,23 @@ static void can_apply_config(struct t_can_dev *dev)
 
   can_software_reset(can_x, TRUE);
 
-  /* AT32 CAN1 shares one bittime_div (1..32) across nominal and data phases */
-  uint32_t nom_cycles = (uint32_t)dev->nom_timing.brp *
-                        (1U + (uint32_t)dev->nom_timing.tseg1 + (uint32_t)dev->nom_timing.tseg2);
-  uint32_t data_cycles = (uint32_t)dev->data_timing.brp *
-                         (1U + (uint32_t)dev->data_timing.tseg1 + (uint32_t)dev->data_timing.tseg2);
-
-  uint32_t chosen_div = 0U;
-  for (uint32_t div = 1U; div <= 32U; div++)
+  struct pcan_at_clock clock = pcan_at_select(pcan_cycles(&dev->nom_timing),
+                                              pcan_cycles(&dev->data_timing));
+  if (clock.divider == 0U)
   {
-    uint32_t nom_tq = nom_cycles / div;
-    uint32_t data_tq = data_cycles / div;
-
-    if ((nom_tq < 3U) || (nom_tq > 641U) || (data_tq < 3U) || (data_tq > 385U))
-    {
-      continue;
-    }
-
-    if (chosen_div == 0U)
-    {
-      chosen_div = div;
-    }
-
-    if (((nom_cycles % div) == 0U) && ((data_cycles % div) == 0U))
-    {
-      uint32_t nom_bts1 = 0U;
-      uint32_t nom_bts2 = 0U;
-      uint32_t nom_sjw = 0U;
-      uint32_t data_bts1 = 0U;
-      uint32_t data_bts2 = 0U;
-      uint32_t data_sjw = 0U;
-      scale_timing_for_div(&dev->nom_timing, div, 513U, 128U, &nom_bts1, &nom_bts2, &nom_sjw);
-      scale_timing_for_div(&dev->data_timing, div, 257U, 128U, &data_bts1, &data_bts2, &data_sjw);
-      if (((nom_bts1 + nom_bts2) == nom_tq) && ((data_bts1 + data_bts2) == data_tq))
-      {
-        chosen_div = div;
-        break;
-      }
-    }
+    dev->bus_active = 0U;
+    return;
   }
-
-  if (chosen_div == 0U)
-  {
-    chosen_div = 1U;
-    for (uint32_t div = 1U; div <= 32U; div++)
-    {
-      if ((nom_cycles / div) <= 641U)
-      {
-        chosen_div = div;
-        break;
-      }
-    }
-  }
-
-  uint32_t nom_bts1 = 0U;
-  uint32_t nom_bts2 = 0U;
-  uint32_t nom_sjw = 0U;
-  uint32_t data_bts1 = 0U;
-  uint32_t data_bts2 = 0U;
-  uint32_t data_sjw = 0U;
-
-  scale_timing_for_div(&dev->nom_timing, chosen_div, 513U, 128U, &nom_bts1, &nom_bts2, &nom_sjw);
-  scale_timing_for_div(&dev->data_timing, chosen_div, 257U, 128U, &data_bts1, &data_bts2, &data_sjw);
+  crm_can_clock_select(can_x == CAN1 ? CRM_CAN1 : CRM_CAN2,
+                       clock.use_pllu ? CRM_CAN_CLOCK_SOURCE_PLLU : CRM_CAN_CLOCK_SOURCE_PCLK);
+  dev->brs_ok = clock.brs_ok;
+  uint32_t nom_bts1, nom_bts2, nom_sjw, data_bts1, data_bts2, data_sjw;
+  scale_timing(&dev->nom_timing, clock.nominal_tq, 513U, 128U, &nom_bts1, &nom_bts2, &nom_sjw);
+  scale_timing(&dev->data_timing, clock.data_tq, 257U, 128U, &data_bts1, &data_bts2, &data_sjw);
 
   can_bittime_type bittime;
   can_bittime_default_para_init(&bittime);
-  bittime.bittime_div = (uint8_t)chosen_div;
+  bittime.bittime_div = clock.divider;
   bittime.ac_bts1_size = (uint16_t)nom_bts1;
   bittime.ac_bts2_size = (uint8_t)nom_bts2;
   bittime.ac_rsaw_size = (uint8_t)nom_sjw;
@@ -510,7 +387,12 @@ int pcan_can_init_ex(int bus, uint32_t bitrate)
   uint32_t tseg2 = 0U;
   uint32_t sjw = 0U;
 
-  get_precalculated_nominal(bitrate, &brp, &tseg1, &tseg2, &sjw);
+  struct t_can_bitrate nominal;
+  if (pcan_nominal_preset(bitrate, &nominal) < 0) return -1;
+  brp = nominal.brp;
+  tseg1 = nominal.tseg1;
+  tseg2 = nominal.tseg2;
+  sjw = nominal.sjw;
   dev->nom_timing.brp = (uint16_t)brp;
   dev->nom_timing.tseg1 = (uint16_t)tseg1;
   dev->nom_timing.tseg2 = (uint8_t)tseg2;
@@ -578,11 +460,11 @@ void pcan_can_set_loopback(int bus, uint8_t loopback)
   can_apply_config(&can_dev_array[bus]);
 }
 
-void pcan_can_set_bus_active(int bus, uint16_t mode)
+int pcan_can_set_bus_active(int bus, uint16_t mode)
 {
   if ((bus < 0) || (bus >= CAN_BUS_TOTAL))
   {
-    return;
+    return -1;
   }
 
   struct t_can_dev *dev = &can_dev_array[bus];
@@ -590,6 +472,7 @@ void pcan_can_set_bus_active(int bus, uint16_t mode)
   dev->last_status = 0U;
   pcan_can_tx_abort(bus);
   can_apply_config(dev);
+  return (mode && !dev->bus_active) ? -1 : 0;
 }
 
 void pcan_can_tx_abort(int bus)
@@ -630,8 +513,9 @@ void pcan_can_set_bitrate(int bus, uint32_t bitrate, int is_data_bitrate)
   }
   else
   {
-    get_precalculated_nominal(bitrate, &brp, &tseg1, &tseg2, &sjw);
-    (void)pcan_can_set_nominal_timing(bus, brp, tseg1, tseg2, sjw);
+    struct t_can_bitrate t;
+    if (pcan_nominal_preset(bitrate, &t) == 0)
+      (void)pcan_can_set_nominal_timing(bus, t.brp, t.tseg1, t.tseg2, t.sjw);
   }
 }
 
@@ -685,6 +569,12 @@ int pcan_can_write(int bus, struct t_can_msg *p_msg)
   if (dev->is_physical == 0U)
   {
     return 0;
+  }
+
+  if ((p_msg->flags & MSG_FLAG_BRS) && !dev->brs_ok)
+  {
+    ++dev->tx_errs;
+    return -1;
   }
 
   uint32_t next_head = (dev->tx_head + 1U) % CAN_TX_FIFO_SIZE;

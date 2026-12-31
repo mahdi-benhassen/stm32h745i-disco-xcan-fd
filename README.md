@@ -32,3 +32,11 @@ cmake --preset Release
 cmake --build --preset Release --parallel
 ```
 Outputs are written to `build/Release/AT_START_F457_PCAN_FD.{elf,hex,bin,map}`. Pre-built GitHub Actions artifacts (`.elf`, `.hex`, `.bin`, `.map`, `SHA256SUMS`) are also attached to every CI run.
+
+## Verifying 1.1.0
+
+Run `gcc -std=c11 -Wall -Wextra -Werror -Iapp/pcan tests/test_timing.c -o timing && ./timing` on the host.
+The tests cover 16 nominal presets and all 95 exact encodings across the six host clocks.
+For 800 kbit/s use a host clock other than 30 MHz, which would need 37.5 cycles per bit.
+
+The controller shares one divider for both phases. When PCLK cannot produce the requested period, the driver can select the existing 48 MHz PLLU output for that channel. At 5 kbit/s the default 2 Mbit/s data phase cannot share a legal divider. Use Classic CAN for this test. The driver rejects BRS transmission for incompatible phase pairs.

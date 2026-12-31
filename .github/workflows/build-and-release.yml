@@ -26,6 +26,11 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Check controller timing and host clock translation
+        run: |
+          gcc -Wall -Wextra -Werror -std=c11 -Iapp/pcan tests/test_timing.c -o /tmp/timing
+          /tmp/timing
+
       - name: Install ARM GCC toolchain and Ninja
         run: |
           sudo apt-get update
@@ -136,7 +141,7 @@ jobs:
         run: |
           set -euo pipefail
           prerelease_flag=()
-          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+          if [[ "${GITHUB_REF_NAME#at-start-f457-v}" == *-* ]]; then
             prerelease_flag+=(--prerelease)
           fi
 
