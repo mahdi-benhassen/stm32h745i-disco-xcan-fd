@@ -2,6 +2,7 @@
 #include <string.h>
 #include "hpm_usbd_compat.h"
 #include "pcanpro_can.h"
+#include "pcan_timing.h"
 #include "pcan_usbpro_fw.h"
 #include "pcanfd_usb_fw.h"
 #include "pcanpro_timestamp.h"
@@ -44,6 +45,7 @@ static struct
   {
     uint8_t   silient;
     uint8_t   bus_active;
+    uint8_t   invalid_timing;
     uint8_t   loopback;
     uint8_t   err_mask;
     uint32_t  channel_nr;
@@ -69,14 +71,14 @@ static struct
   .can[0] =
   {
     .channel_nr = 0xFFFFFFFFU,
-    .can_clock = PCAN_FDCAN_CLOCK_HZ,
+    .can_clock = 80000000U,
     .nominal_qt = 2000U, /* 500 kbps */
     .data_qt = 500U,     /* 2 Mbps */
   },
   .can[1] =
   {
     .channel_nr = 0xFFFFFFFFU,
-    .can_clock = PCAN_FDCAN_CLOCK_HZ,
+    .can_clock = 80000000U,
     .nominal_qt = 2000U,
     .data_qt = 500U,
   },
@@ -556,56 +558,21 @@ static int pcan_protocol_set_baudrate(uint8_t channel, const struct t_can_bitrat
     return -1;
   }
 
-  uint32_t clk = pcan_device.can[channel].can_clock;
-  uint32_t total_tq = 1U + (uint32_t)pcur->tseg1 + (uint32_t)pcur->tseg2;
-  if ((pcur->brp == 0U) || (total_tq <= 1U) || (clk == 0U))
-  {
+  struct t_can_bitrate hw;
+  const int data = pdata_bitrate != NULL;
+  if (pcan_map_timing(pcan_device.can[channel].can_clock, pcur, data, &hw) < 0)
     return -1;
-  }
 
-  uint32_t bitrate = (clk / pcur->brp) / total_tq;
-  if (bitrate == 0U)
-  {
-    return -1;
-  }
+  const int rc = data
+      ? pcan_can_set_data_timing(channel, hw.brp, hw.tseg1, hw.tseg2, hw.sjw)
+      : pcan_can_set_nominal_timing(channel, hw.brp, hw.tseg1, hw.tseg2, hw.sjw);
+  if (rc < 0) return rc;
 
-  int is_data = (pdata_bitrate != NULL) ? 1 : 0;
-
-  if ((PCAN_FDCAN_CLOCK_HZ % clk) == 0U)
-  {
-    uint32_t scale = PCAN_FDCAN_CLOCK_HZ / clk;
-    uint32_t hw_brp = (uint32_t)pcur->brp * scale;
-    uint32_t max_brp = (is_data != 0) ? 32U : 512U;
-
-    if (hw_brp <= max_brp)
-    {
-      int rc = (is_data != 0)
-                   ? pcan_can_set_data_timing(channel, hw_brp, pcur->tseg1, pcur->tseg2, pcur->sjw)
-                   : pcan_can_set_nominal_timing(channel, hw_brp, pcur->tseg1, pcur->tseg2, pcur->sjw);
-      if (rc < 0)
-      {
-        return rc;
-      }
-    }
-    else
-    {
-      pcan_can_set_bitrate(channel, bitrate, is_data);
-    }
-  }
+  uint32_t bit_ns = (uint32_t)((uint64_t)pcan_cycles(&hw) * 1000000000U / PCAN_FDCAN_CLOCK_HZ);
+  if (data)
+    pcan_device.can[channel].data_qt = bit_ns;
   else
-  {
-    pcan_can_set_bitrate(channel, bitrate, is_data);
-  }
-
-  if (is_data != 0)
-  {
-    pcan_device.can[channel].data_qt = 1000000000U / bitrate;
-  }
-  else
-  {
-    pcan_device.can[channel].nominal_qt = 1000000000U / bitrate;
-  }
-
+    pcan_device.can[channel].nominal_qt = bit_ns;
   return 0;
 }
 
@@ -637,27 +604,18 @@ static void pcan_protocol_process_cmd(const uint8_t *ptr, uint16_t size)
         break;
 
       case UCAN_CMD_NORMAL_MODE:
-        if (channel < CAN_CHANNEL_MAX)
-        {
-          if (pcan_device.can[channel].silient != 0U)
-          {
-            pcan_can_set_silent(channel, 0U);
-            pcan_device.can[channel].silient = 0U;
-          }
-          pcan_device.can[channel].bus_active = 1U;
-          pcan_can_set_bus_active(channel, 1U);
-          pcan_protocol_send_status(channel, 0U);
-        }
-        break;
-
       case UCAN_CMD_LISTEN_ONLY_MODE:
         if (channel < CAN_CHANNEL_MAX)
         {
-          pcan_can_set_silent(channel, 1U);
-          pcan_can_set_bus_active(channel, 1U);
-          pcan_device.can[channel].silient = 1U;
-          pcan_device.can[channel].bus_active = 1U;
-          pcan_protocol_send_status(channel, 0U);
+          uint8_t silent = (opcode == UCAN_CMD_LISTEN_ONLY_MODE);
+          uint8_t invalid = pcan_device.can[channel].invalid_timing;
+          if (pcan_device.can[channel].opt_mask & UCAN_OPTION_20AB_MODE)
+            invalid &= 1U; /* Classic CAN does not use the data phase. */
+          pcan_can_set_silent(channel, silent);
+          pcan_device.can[channel].silient = silent;
+          int rc = pcan_can_set_bus_active(channel, invalid ? 0U : 1U);
+          pcan_device.can[channel].bus_active = (!invalid && rc == 0);
+          pcan_protocol_send_status(channel, pcan_device.can[channel].bus_active ? 0U : 0x08U);
         }
         break;
 
@@ -674,7 +632,10 @@ static void pcan_protocol_process_cmd(const uint8_t *ptr, uint16_t size)
           br.tseg2 = (uint8_t)(((uint32_t)timing.tseg2 & (uint32_t)UCAN_TSLOW_TSEG2_MASK) + 1U);
           br.sjw = (uint8_t)(((uint32_t)timing.sjw_t & (uint32_t)UCAN_TSLOW_SJW_MASK) + 1U);
 
-          (void)pcan_protocol_set_baudrate(channel, &br, NULL);
+          if (pcan_protocol_set_baudrate(channel, &br, NULL) < 0)
+            pcan_device.can[channel].invalid_timing |= 1U;
+          else
+            pcan_device.can[channel].invalid_timing &= (uint8_t)~1U;
         }
         break;
 
@@ -691,7 +652,10 @@ static void pcan_protocol_process_cmd(const uint8_t *ptr, uint16_t size)
           br.tseg2 = (uint8_t)(((uint32_t)timing.tseg2 & (uint32_t)UCAN_TFAST_TSEG2_MASK) + 1U);
           br.sjw = (uint8_t)(((uint32_t)timing.sjw & (uint32_t)UCAN_TFAST_SJW_MASK) + 1U);
 
-          (void)pcan_protocol_set_baudrate(channel, NULL, &br);
+          if (pcan_protocol_set_baudrate(channel, NULL, &br) < 0)
+            pcan_device.can[channel].invalid_timing |= 2U;
+          else
+            pcan_device.can[channel].invalid_timing &= (uint8_t)~2U;
         }
         break;
 

@@ -99,7 +99,7 @@ void pcan_can_set_silent(int bus, uint8_t silent_mode) { (void)bus; (void)silent
 void pcan_can_set_iso_mode(int bus, uint8_t iso_mode) { (void)bus; (void)iso_mode; }
 void pcan_can_set_20ab_mode(int bus, uint8_t force_classic) { (void)bus; (void)force_classic; }
 void pcan_can_set_loopback(int bus, uint8_t loopback) { (void)bus; (void)loopback; }
-void pcan_can_set_bus_active(int bus, uint16_t mode) { (void)bus; (void)mode; }
+int pcan_can_set_bus_active(int bus, uint16_t mode) { (void)bus; (void)mode; return 0; }
 void pcan_can_tx_abort(int bus) { (void)bus; g_tx_abort_count++; g_tx_count = 0U; }
 uint32_t pcan_can_tx_free_slots(int bus) { (void)bus; return 127U - g_tx_count; }
 void pcan_can_set_bitrate(int bus, uint32_t bitrate, int is_data_bitrate) { (void)bus; (void)bitrate; (void)is_data_bitrate; }

@@ -42,3 +42,11 @@ The root [`CMakeLists.txt`](CMakeLists.txt) invokes `generate_ide_projects()`, s
 2. Point **User Application Path** to this repo (`Enable User Application Path`), **Build Type** = `flash_xip`
 3. Click **Generate**
 4. Click **Open with IDE (SES)** to build and flash/debug in Segger Embedded Studio.
+
+## Verifying 1.1.0
+
+Run `gcc -std=c11 -Wall -Wextra -Werror -Iapp/pcan tests/test_timing.c -o timing && ./timing` on the host.
+The tests cover 16 nominal presets and all 95 exact encodings across the six host clocks.
+For 800 kbit/s use a host clock other than 30 MHz, which would need 37.5 cycles per bit.
+
+The device descriptor advertises no serial string. USBTreeView should show iSerialNumber = 0 after a fresh enumeration. The device ID returned over the vendor protocol is independent of that field.
