@@ -11,7 +11,7 @@ set(CONFIG_CHERRYUSB_DEVICE 1)
 set(APP_NAME "HPM5300EVK_PCAN_FD")
 
 find_package(hpm-sdk REQUIRED HINTS $ENV{HPM_SDK_BASE})
-project(hpm5300evk_pcan_fd VERSION 1.1.0)
+project(hpm5300evk_pcan_fd VERSION 1.1.2)
 
 sdk_ld_options("--specs=nano.specs")
 

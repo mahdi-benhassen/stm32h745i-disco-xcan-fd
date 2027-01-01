@@ -26,6 +26,21 @@ Unlike Full-Speed-only USB PHYs (12 Mbps / 64 B packets), the **`HPM5361`** inte
 
 Open-source development defaults (`0x0483` / `0x0011`, `"XCAN"` / `"XCAN-USB Pro FD"`) are isolated in [`app/pcan/pcan_usb_ids.h`](app/pcan/pcan_usb_ids.h).
 
+## CAN FD data phase
+
+The 80 MHz controller presets are 0.5, 1, 2, 4, 5, 8 and 10 Mbit/s.
+Initialization uses 2 Mbit/s. Unknown preset requests leave timing unchanged.
+USB fast timing commands specify their own segments. CI checks both paths.
+
+The HPM5300EVK's [TJA1042T/3](https://www.nxp.com/docs/en/data-sheet/TJA1042.pdf)
+has guaranteed CAN FD timing through 5 Mbit/s. Use a suitably rated transceiver
+and peer for 8 or 10 Mbit/s. Only MCAN3 is connected to the physical port.
+
+For each supported test setup, use a terminated two-node bus at 500 kbit/s
+nominal with BRS enabled. Exchange 64-byte frames in both directions, compare
+sequence numbers and payloads, record error counters and measure the data bit
+period with a scope. A successful software test alone cannot verify the bus.
+
 ## Building
 
 ### Option 1: CMake + RISC-V GCC (`hpm_sdk v1.13.0`)

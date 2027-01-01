@@ -127,20 +127,6 @@ static uint8_t dlc_to_len(uint8_t dlc)
   return dlc_bytes[dlc & 0x0FU];
 }
 
-static void get_precalculated_data(uint32_t bitrate, uint32_t *brp,
-                                   uint32_t *tseg1, uint32_t *tseg2, uint32_t *sjw)
-{
-  switch (bitrate)
-  {
-    case 5000000U: *brp = 1U; *tseg1 = 11U; *tseg2 = 4U; *sjw = 4U; break;
-    case 4000000U: *brp = 1U; *tseg1 = 15U; *tseg2 = 4U; *sjw = 4U; break;
-    default:
-    case 2000000U: *brp = 2U; *tseg1 = 15U; *tseg2 = 4U; *sjw = 4U; break;
-    case 1000000U: *brp = 4U; *tseg1 = 15U; *tseg2 = 4U; *sjw = 4U; break;
-    case 500000U:  *brp = 8U; *tseg1 = 15U; *tseg2 = 4U; *sjw = 4U; break;
-  }
-}
-
 static uint32_t mcan3_hw_init_once(MCAN_Type *base)
 {
   static uint8_t done = 0U;
@@ -323,24 +309,12 @@ int pcan_can_init_ex(int bus, uint32_t bitrate)
   }
 
   struct t_can_dev *dev = &can_dev_array[bus];
-  uint32_t brp = 0U, tseg1 = 0U, tseg2 = 0U, sjw = 0U;
+  struct t_can_bitrate nominal, data;
+  if (pcan_nominal_preset(bitrate, &nominal) < 0 ||
+      pcan_data_preset(2000000U, &data) < 0) return -1;
 
-  struct t_can_bitrate nominal;
-  if (pcan_nominal_preset(bitrate, &nominal) < 0) return -1;
-  brp = nominal.brp;
-  tseg1 = nominal.tseg1;
-  tseg2 = nominal.tseg2;
-  sjw = nominal.sjw;
-  dev->nom_timing.brp = (uint16_t)brp;
-  dev->nom_timing.tseg1 = (uint16_t)tseg1;
-  dev->nom_timing.tseg2 = (uint8_t)tseg2;
-  dev->nom_timing.sjw = (uint8_t)sjw;
-
-  get_precalculated_data(2000000U, &brp, &tseg1, &tseg2, &sjw);
-  dev->data_timing.brp = (uint16_t)brp;
-  dev->data_timing.tseg1 = (uint16_t)tseg1;
-  dev->data_timing.tseg2 = (uint8_t)tseg2;
-  dev->data_timing.sjw = (uint8_t)sjw;
+  dev->nom_timing = nominal;
+  dev->data_timing = data;
 
   dev->bus_active = 0U;
   dev->silent_mode = 0U;
@@ -425,23 +399,16 @@ void pcan_can_tx_abort(int bus)
 
 void pcan_can_set_bitrate(int bus, uint32_t bitrate, int is_data_bitrate)
 {
-  uint32_t brp = 0U, tseg1 = 0U, tseg2 = 0U, sjw = 0U;
-
-  if ((bus < 0) || (bus >= CAN_BUS_TOTAL) || (bitrate == 0U))
+  struct t_can_bitrate t;
+  if (bus < 0 || bus >= CAN_BUS_TOTAL) return;
+  if (is_data_bitrate)
   {
-    return;
+    if (pcan_data_preset(bitrate, &t) == 0)
+      (void)pcan_can_set_data_timing(bus, t.brp, t.tseg1, t.tseg2, t.sjw);
   }
-
-  if (is_data_bitrate != 0)
+  else if (pcan_nominal_preset(bitrate, &t) == 0)
   {
-    get_precalculated_data(bitrate, &brp, &tseg1, &tseg2, &sjw);
-    (void)pcan_can_set_data_timing(bus, brp, tseg1, tseg2, sjw);
-  }
-  else
-  {
-    struct t_can_bitrate t;
-    if (pcan_nominal_preset(bitrate, &t) == 0)
-      (void)pcan_can_set_nominal_timing(bus, t.brp, t.tseg1, t.tseg2, t.sjw);
+    (void)pcan_can_set_nominal_timing(bus, t.brp, t.tseg1, t.tseg2, t.sjw);
   }
 }
 

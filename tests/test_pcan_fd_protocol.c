@@ -105,7 +105,13 @@ uint32_t pcan_can_tx_free_slots(int bus) { (void)bus; return 127U - g_tx_count; 
 void pcan_can_set_bitrate(int bus, uint32_t bitrate, int is_data_bitrate) { (void)bus; (void)bitrate; (void)is_data_bitrate; }
 void pcan_can_set_bitrate_ex(int bus, uint16_t brp, uint8_t tseg1, uint8_t tseg2, uint8_t sjw) { (void)bus; (void)brp; (void)tseg1; (void)tseg2; (void)sjw; }
 int pcan_can_set_nominal_timing(int bus, uint32_t brp, uint32_t tseg1, uint32_t tseg2, uint32_t sjw) { (void)bus; (void)brp; (void)tseg1; (void)tseg2; (void)sjw; return 0; }
-int pcan_can_set_data_timing(int bus, uint32_t brp, uint32_t tseg1, uint32_t tseg2, uint32_t sjw) { (void)bus; (void)brp; (void)tseg1; (void)tseg2; (void)sjw; return 0; }
+static uint32_t fast_cycles;
+int pcan_can_set_data_timing(int bus, uint32_t brp, uint32_t tseg1, uint32_t tseg2, uint32_t sjw)
+{
+  assert(bus == 0 && sjw && sjw <= tseg2);
+  fast_cycles = brp * (1U + tseg1 + tseg2);
+  return 0;
+}
 int pcan_can_write(int bus, struct t_can_msg *p_msg) { (void)bus; assert(g_tx_count < 128U); g_tx_queue[g_tx_count++] = *p_msg; return 0; }
 void pcan_can_install_rx_callback(int bus, int (*rx_isr)(uint8_t, struct t_can_msg *)) { g_rx_cb[bus] = rx_isr; }
 void pcan_can_install_tx_callback(int bus, int (*tx_isr)(uint8_t, struct t_can_msg *)) { g_tx_cb[bus] = tx_isr; }
@@ -132,6 +138,21 @@ int main(void)
   USBD_SetupReqTypedef req = { 0 };
 
   pcan_protocol_init();
+
+  /* Encoded BRP, TSEG1, TSEG2 and SJW fields are one less than actual. */
+  const uint8_t fast_fields[][4] = {
+    {3, 14, 3, 3}, {1, 14, 3, 3}, {0, 14, 3, 3},
+    {0, 10, 3, 3}, {0, 6, 1, 1}, {0, 4, 1, 1}
+  };
+  const uint32_t mbps[] = {1, 2, 4, 5, 8, 10};
+  for (unsigned i = 0; i < sizeof(mbps) / sizeof(mbps[0]); ++i)
+  {
+    const uint8_t *f = fast_fields[i];
+    struct ucan_timing_fast fast = {UCAN_CMD_TIMING_FAST, 0, f[3], f[2], f[1], f[0]};
+    fast_cycles = 0;
+    send_cmd(UCAN_CMD_TIMING_FAST, 0U, ((const uint8_t *)&fast) + 2);
+    assert(fast_cycles * mbps[i] == 80);
+  }
 
   /* 1. Vendor requests (0xC3 / 0x43) */
   req.bmRequestType = 0xC3U;
