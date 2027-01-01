@@ -675,6 +675,9 @@ int pcan_can_stats(int bus, struct t_can_stats *p_stats)
   p_stats->rx_msgs = p_dev->rx_msgs;
   p_stats->rx_errs = p_dev->rx_errs;
   p_stats->rx_ovfs = p_dev->rx_ovfs;
+#ifdef XCAN_DASHBOARD
+  p_stats->status = p_dev->last_status;
+#endif
 
   return (int)sizeof(struct t_can_stats);
 }

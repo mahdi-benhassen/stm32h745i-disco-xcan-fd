@@ -10,6 +10,9 @@
 #include "pcanpro_led.h"
 #include "pcanpro_usbd.h"
 #include "pcan_usb_device.h"
+#ifdef XCAN_DASHBOARD
+#include "dashboard.h"
+#endif
 
 #define CAN_CHANNEL_MAX            (2U)
 #define PCAN_USB_DATA_BUFFER_SIZE  (2048U)
@@ -81,6 +84,21 @@ static struct
     .data_qt = 500U,
   },
 };
+
+#ifdef XCAN_DASHBOARD
+/* Called from the foreground between protocol polls. No controller I/O. */
+void dashboard_channel_read(unsigned bus, struct dashboard_channel *sample)
+{
+  if (!sample || bus >= CAN_CHANNEL_MAX) return;
+  sample->active = pcan_device.can[bus].bus_active;
+  sample->listen = pcan_device.can[bus].silient;
+  sample->classic = (pcan_device.can[bus].opt_mask & UCAN_OPTION_20AB_MODE) != 0U;
+  sample->invalid = pcan_device.can[bus].invalid_timing & (sample->classic ? 1U : 3U);
+  sample->load_pct = sample->active ? pcan_device.can[bus].bus_load : 0U;
+  sample->nominal_bps = 1000000000U / pcan_device.can[bus].nominal_qt;
+  sample->data_bps = 1000000000U / pcan_device.can[bus].data_qt;
+}
+#endif
 
 static uint8_t data_buffer[PCAN_USB_DATA_BUFFER_SIZE] __attribute__((aligned(4)));
 static uint16_t data_pos;

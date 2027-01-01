@@ -108,3 +108,8 @@ add_custom_command(TARGET ${CMAKE_PROJECT_NAME} POST_BUILD
 
 
 
+
+option(XCAN_DASHBOARD "Enable the STM32H745I-DISCO LVGL monitor" OFF)
+if(XCAN_DASHBOARD)
+    include(App/dashboard/dashboard.cmake)
+endif()
