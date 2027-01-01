@@ -15,7 +15,7 @@ set(CMAKE_CXX_COMPILER_FORCED "true")
 set(CMAKE_PROJECT_NAME PCAN_STM32H745I)
 
 # Core project settings
-project(${CMAKE_PROJECT_NAME} VERSION 1.1.1)
+project(${CMAKE_PROJECT_NAME} VERSION 1.1.2)
 
 # Include external project file
 include("mx-generated.cmake")

@@ -97,3 +97,22 @@ static inline int pcan_nominal_preset(uint32_t rate, struct t_can_bitrate *out)
       : (struct t_can_bitrate){ 1U, 13U, 2U, 2U };
   return pcan_solve_timing(PCAN_FDCAN_CLOCK_HZ, rate, &target, 0, out);
 }
+
+/* Data-phase controller presets at 80 MHz. Check the transceiver and bus
+ * separately. A missing preset must never silently select 2 Mbit/s. */
+static inline int pcan_data_preset(uint32_t rate, struct t_can_bitrate *out)
+{
+  if (!out) return -1;
+  switch (rate)
+  {
+    case   500000U: *out = (struct t_can_bitrate){8, 15, 4, 4}; break;
+    case  1000000U: *out = (struct t_can_bitrate){4, 15, 4, 4}; break;
+    case  2000000U: *out = (struct t_can_bitrate){2, 15, 4, 4}; break;
+    case  4000000U: *out = (struct t_can_bitrate){1, 15, 4, 4}; break;
+    case  5000000U: *out = (struct t_can_bitrate){1, 11, 4, 4}; break;
+    case  8000000U: *out = (struct t_can_bitrate){1,  7, 2, 2}; break;
+    case 10000000U: *out = (struct t_can_bitrate){1,  5, 2, 2}; break;
+    default: return -1;
+  }
+  return 0;
+}

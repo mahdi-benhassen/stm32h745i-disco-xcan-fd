@@ -14,6 +14,22 @@ Dual-channel USB-to-CAN-FD adapter firmware for the **STM32H745I-DISCO** board, 
 | **LEDs (Active-LOW)** | `LED1` (`PJ2`, Green) / `LED2` (`PI13`, Red) | `LED1` = device status, `LED2` = dual-channel CAN RX/TX activity |
 | **Cortex-M4** | `CM4` idle loop (`__WFI()`) | Required for `DUAL_CORE_BOOT_SYNC_SEQUENCE` (HSEM wakeup) |
 
+## CAN FD data phase
+
+The 80 MHz controller presets are 0.5, 1, 2, 4, 5, 8 and 10 Mbit/s.
+Initialization uses 2 Mbit/s. Unknown preset requests leave timing unchanged.
+USB fast timing commands specify their own segments. CI checks both paths.
+
+Check the [board revision](https://www.st.com/resource/en/schematic_pack/mb1381-h745xi-b01-schematic.pdf#page=8).
+The [MCP2562FD](https://www.microchip.com/en-us/product/MCP2562FD) lists
+8 Mbit/s maximum. Validate 8 Mbit/s on the bench. Testing 10 Mbit/s requires
+a different physical setup rated for that speed.
+
+For each supported test setup, use a terminated two-node bus at 500 kbit/s
+nominal with BRS enabled. Exchange 64-byte frames in both directions, compare
+sequence numbers and payloads, record error counters and measure the data bit
+period with a scope. A successful software test alone cannot verify the bus.
+
 ## Building (CMake + Ninja + ARM GCC)
 
 Configure and build both cores (`CM4` and `CM7`):

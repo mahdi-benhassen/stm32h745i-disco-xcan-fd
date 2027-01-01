@@ -70,7 +70,13 @@ int pcan_can_set_nominal_timing(int b, uint32_t brp, uint32_t t1, uint32_t t2, u
   last_cycles = brp * (1U + t1 + t2);
   return 0;
 }
-int pcan_can_set_data_timing(int b, uint32_t p, uint32_t a, uint32_t z, uint32_t j) { return 0; }
+static uint32_t fast_cycles;
+int pcan_can_set_data_timing(int bus, uint32_t brp, uint32_t tseg1, uint32_t tseg2, uint32_t sjw)
+{
+  assert(bus == 0 && sjw && sjw <= tseg2);
+  fast_cycles = brp * (1U + tseg1 + tseg2);
+  return 0;
+}
 int pcan_can_write(int b, struct t_can_msg *m) { sent = *m; return 0; }
 void pcan_can_install_rx_callback(int b, int (*cb)(uint8_t, struct t_can_msg *)) { receive[b] = cb; }
 void pcan_can_install_tx_callback(int b, int (*cb)(uint8_t, struct t_can_msg *)) {}
@@ -112,6 +118,22 @@ int main(void)
   send_out(0, loaded, 2);
   pcan_usb_device_poll();
   assert(stalls == 0);
+
+  /* Encoded BRP, TSEG1, TSEG2 and SJW fields are one less than actual. */
+  const uint8_t fast_fields[][4] = {
+    {3, 14, 3, 3}, {1, 14, 3, 3}, {0, 14, 3, 3},
+    {0, 10, 3, 3}, {0, 6, 1, 1}, {0, 4, 1, 1}
+  };
+  const uint32_t mbps[] = {1, 2, 4, 5, 8, 10};
+  for (unsigned i = 0; i < sizeof(mbps) / sizeof(mbps[0]); ++i)
+  {
+    const uint8_t *f = fast_fields[i];
+    struct ucan_timing_fast fast = {UCAN_CMD_TIMING_FAST, 0, f[3], f[2], f[1], f[0]};
+    fast_cycles = 0;
+    send_out(1, &fast, sizeof(fast));
+    pcan_usb_device_poll();
+    assert(fast_cycles * mbps[i] == 80);
+  }
 
   struct ucan_timing_slow slow = { UCAN_CMD_TIMING_SLOW, 0, 1, 1, 12, 999 };
   uint8_t packet[64] = { 0 };

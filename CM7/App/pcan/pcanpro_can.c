@@ -109,46 +109,6 @@ static uint8_t fdcan_dlc_to_len(uint32_t dlc)
   return 64U;
 }
 
-static void get_precalculated_data(uint32_t bitrate, uint32_t *brp,
-                                   uint32_t *tseg1, uint32_t *tseg2, uint32_t *sjw)
-{
-  /* 80 MHz FDCAN kernel clock data phase timings */
-  switch (bitrate)
-  {
-    case 5000000U:
-      *brp = 1U;
-      *tseg1 = 11U;
-      *tseg2 = 4U;
-      *sjw = 4U;
-      break;
-    case 4000000U:
-      *brp = 1U;
-      *tseg1 = 15U;
-      *tseg2 = 4U;
-      *sjw = 4U;
-      break;
-    default:
-    case 2000000U:
-      *brp = 2U;
-      *tseg1 = 15U;
-      *tseg2 = 4U;
-      *sjw = 4U;
-      break;
-    case 1000000U:
-      *brp = 4U;
-      *tseg1 = 15U;
-      *tseg2 = 4U;
-      *sjw = 4U;
-      break;
-    case 500000U:
-      *brp = 8U;
-      *tseg1 = 15U;
-      *tseg2 = 4U;
-      *sjw = 4U;
-      break;
-  }
-}
-
 /* Called once on transition to normal or listen-only mode. HAL_FDCAN_Init
  * clears this instance's allocated message RAM, leaving the other bus live. */
 static int pcan_can_reinit(int bus)
@@ -524,27 +484,21 @@ int pcan_can_init_ex(int bus, uint32_t bitrate)
     return -1;
   }
 
-  uint32_t brp, tseg1, tseg2, sjw;
-  struct t_can_bitrate nominal;
-  if (pcan_nominal_preset(bitrate, &nominal) < 0) return -1;
-  brp = nominal.brp;
-  tseg1 = nominal.tseg1;
-  tseg2 = nominal.tseg2;
-  sjw = nominal.sjw;
+  struct t_can_bitrate nominal, data;
+  if (pcan_nominal_preset(bitrate, &nominal) < 0 ||
+      pcan_data_preset(2000000U, &data) < 0) return -1;
 
   hfdcan->Init.AutoRetransmission = ENABLE;
   hfdcan->Init.TransmitPause = DISABLE;
   hfdcan->Init.ProtocolException = DISABLE;
-  hfdcan->Init.NominalPrescaler = brp;
-  hfdcan->Init.NominalTimeSeg1 = tseg1;
-  hfdcan->Init.NominalTimeSeg2 = tseg2;
-  hfdcan->Init.NominalSyncJumpWidth = sjw;
-
-  get_precalculated_data(2000000U, &brp, &tseg1, &tseg2, &sjw);
-  hfdcan->Init.DataPrescaler = brp;
-  hfdcan->Init.DataTimeSeg1 = tseg1;
-  hfdcan->Init.DataTimeSeg2 = tseg2;
-  hfdcan->Init.DataSyncJumpWidth = sjw;
+  hfdcan->Init.NominalPrescaler = nominal.brp;
+  hfdcan->Init.NominalTimeSeg1 = nominal.tseg1;
+  hfdcan->Init.NominalTimeSeg2 = nominal.tseg2;
+  hfdcan->Init.NominalSyncJumpWidth = nominal.sjw;
+  hfdcan->Init.DataPrescaler = data.brp;
+  hfdcan->Init.DataTimeSeg1 = data.tseg1;
+  hfdcan->Init.DataTimeSeg2 = data.tseg2;
+  hfdcan->Init.DataSyncJumpWidth = data.sjw;
 
   p_dev->bus_active = 0U;
   p_dev->silent_mode = 0U;
@@ -690,23 +644,16 @@ int pcan_can_set_data_timing(int bus, uint32_t brp, uint32_t tseg1, uint32_t tse
 
 void pcan_can_set_bitrate(int bus, uint32_t bitrate, int is_data_bitrate)
 {
-  uint32_t brp, tseg1, tseg2, sjw;
-
-  if ((bus < 0) || (bus >= CAN_BUS_TOTAL))
+  struct t_can_bitrate t;
+  if (bus < 0 || bus >= CAN_BUS_TOTAL) return;
+  if (is_data_bitrate)
   {
-    return;
+    if (pcan_data_preset(bitrate, &t) == 0)
+      (void)pcan_can_set_data_timing(bus, t.brp, t.tseg1, t.tseg2, t.sjw);
   }
-
-  if (is_data_bitrate != 0)
+  else if (pcan_nominal_preset(bitrate, &t) == 0)
   {
-    get_precalculated_data(bitrate, &brp, &tseg1, &tseg2, &sjw);
-    (void)pcan_can_set_data_timing(bus, brp, tseg1, tseg2, sjw);
-  }
-  else
-  {
-    struct t_can_bitrate t;
-    if (pcan_nominal_preset(bitrate, &t) == 0)
-      (void)pcan_can_set_nominal_timing(bus, t.brp, t.tseg1, t.tseg2, t.sjw);
+    (void)pcan_can_set_nominal_timing(bus, t.brp, t.tseg1, t.tseg2, t.sjw);
   }
 }
 
