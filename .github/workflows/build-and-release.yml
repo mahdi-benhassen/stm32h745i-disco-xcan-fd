@@ -52,6 +52,9 @@ jobs:
           ninja --version
           arm-none-eabi-gcc --version
 
+      - name: Compile each Keil target's C file list with its own defines and headers
+        run: python3 tests/check_mdk.py
+
       - name: Build CM7 (Debug & Release)
         working-directory: CM7
         run: |
