@@ -26,6 +26,18 @@ done
 
 Outputs (`.elf`, `.hex`, `.bin`, `.map`) are generated in `CM4/build/Release/` and `CM7/build/Release/`.
 
+## Keil MDK (Arm Compiler 6)
+
+Open `MDK-ARM/PCAN_STM32H745I.uvprojx` from a fresh checkout. Select
+`PCAN_STM32H745I_CM4`, then **Rebuild all target files**. Repeat for
+`PCAN_STM32H745I_CM7`. Both targets list the vendored CherryUSB group.
+CM4 excludes it from the build. Only CM7 should compile `usbd_core.c`,
+`usb_dc_dwc2.c` and `usb_glue_st.c`, once each. Keep the USB headers on CM7.
+
+With ARM GCC on PATH, `python tests/check_mdk.py` checks the project structure
+and compiles each target's C sources with its own defines and include paths.
+Run the two MDK rebuilds to verify the assembler, scatter files and linker.
+
 ## Flashing (Dual-Core)
 
 Both binaries **must** be programmed so `CM7` and `CM4` complete dual-core HSEM boot synchronization:
