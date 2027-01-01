@@ -48,6 +48,21 @@ int main(void)
   assert(!pcan_map_timing(80000000U, &five, 0, &hw));
   assert(pcan_cycles(&hw) == PCAN_FDCAN_CLOCK_HZ / 5000U);
   assert(8U * hw.tseg2 == pcan_tq(&hw));
+  const uint32_t rates[] = {500000, 1000000, 2000000, 4000000, 5000000, 8000000, 10000000};
+  for (unsigned i = 0; i < sizeof(rates) / sizeof(rates[0]); ++i)
+  {
+    struct t_can_bitrate preset;
+    assert(pcan_data_preset(rates[i], &preset) == 0);
+    assert(pcan_cycles(&preset) * rates[i] == PCAN_FDCAN_CLOCK_HZ);
+    assert(preset.tseg2 >= 2 && preset.sjw <= preset.tseg2);
+    assert(pcan_map_timing(80000000U, &preset, 1, &hw) == 0);
+    assert(hw.brp == preset.brp && hw.tseg1 == preset.tseg1);
+    assert(hw.tseg2 == preset.tseg2 && hw.sjw == preset.sjw);
+  }
+  assert(pcan_data_preset(3000000U, &hw) < 0);
+  assert(pcan_cycles(&hw) == 8U);
+  assert(pcan_data_preset(0U, &hw) < 0);
+  assert(pcan_data_preset(8000000U, NULL) < 0);
   struct t_can_bitrate fast = { 2, 15, 4, 4 };
   assert(!pcan_map_timing(80000000U, &fast, 1, &hw));
   assert(pcan_cycles(&hw) == PCAN_FDCAN_CLOCK_HZ / 2000000U);
@@ -55,6 +70,6 @@ int main(void)
   assert(pcan_map_timing(20000000U, &five, 1, &hw) < 0);
   assert(pcan_nominal_preset(0U, &hw) < 0);
   assert(pcan_nominal_preset(1U, &hw) < 0);
-  puts("PASS: 16 presets, 95 exact host encodings, sample point, FD and invalid input");
+  puts("PASS: 16 presets, 95 exact host encodings, sample point, 7 FD presets and invalid input");
   return 0;
 }
