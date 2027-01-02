@@ -69,7 +69,7 @@ This repository ships with open-source default USB identifiers (`VID 0x0483`, `P
 
 CMake and the CM7 target in `MDK-ARM/PCAN_STM32H745I.uvprojx` use the same
 vendored CherryUSB sources. See the [CI commands](.github/workflows/build-and-release.yml)
-for both GCC host tests. They exercise clock conversion, USB descriptor requests,
+for the three GCC host tests. They exercise clock conversion, USB descriptor requests,
 control transfers, command padding, split CAN FD records and transmit completion.
 The tests use mocked peripherals. For a bench comparison with v1.0.0, keep the same
 USB port, driver, bus, ECU and echo setting throughout.
@@ -87,8 +87,28 @@ USB port, driver, bus, ECU and echo setting throughout.
 
 Each CAN IN transfer ends with a four-byte zero record. A single eight-byte
 frame uses 40 bytes on USB. Only full-packet multiples need a terminating ZLP.
-Command collections end at a short packet, ZLP or 512 bytes. After an end
-marker the remaining bytes in that collection are ignored.
+The command endpoint accepts collections of up to 512 bytes. After an end
+marker, firmware ignores the rest of the packet and any full padding packets
+up to that limit. A short packet can start the next collection even when the
+host omitted a zero-length packet (ZLP).
+
+### Checking both H745 channels in PCAN-View (#78)
+
+1. Use two transceivers on the same correctly terminated test bus. Keep the
+   same USB identifiers and driver as the baseline build. Open CH1 and CH2
+   in normal (active) Classic CAN mode at 500 kbit/s.
+2. Send standard ID `0x222`, DLC 8, data `11 22 00 00 00 00 00 88` every
+   10 ms on CH2. Verify reception on CH1, then reverse direction. A host
+   transmit count alone does not establish reception on the bus.
+3. Reopen the channels in the opposite order and repeat. Check 250 kbit/s
+   on both ends as a second point.
+4. If a channel fails to start, capture USB OUT endpoint `0x01` from opening
+   the first channel through the first send. In a CM7 debug build, inspect
+   `pcan_device.can[i].invalid_timing` and `pcan_diagnostics[i]` (0 for CH1,
+   1 for CH2). Record `start_failures`, `hal_error`, `cccr`, `nbtp`, `dbtp`,
+   `last_error`, `data_last_error`, `tx_error_count`, `rx_error_count`,
+   `pending` and `transmitted` before resetting the board. The last two
+   values are FDCAN buffer bitmasks, not frame counts.
 
 ## Attribution
 
