@@ -82,6 +82,31 @@ jobs:
           cmake --preset Release
           cmake --build --preset Release --parallel
 
+      - name: Build optional CM7 dashboard and exercise the simulated LCD
+        run: |
+          gcc -DXCAN_DASHBOARD -ICM7/App/dashboard -std=c11 -Wall -Wextra -Werror -Wno-unused-parameter \
+            -Itests/stubs -ICM7/App/pcan -IMiddlewares/Third_Party/CherryUSB/common -IMiddlewares/Third_Party/CherryUSB/core \
+            tests/test_usb.c CM7/App/pcan/pcan_usb_device.c CM7/App/pcan/pcanpro_fd_protocol.c \
+            Middlewares/Third_Party/CherryUSB/core/usbd_core.c -o /tmp/usbtest
+          /tmp/usbtest
+          cmake -S CM7 -B CM7/build/LCD -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/gcc-arm-none-eabi.cmake" -DXCAN_DASHBOARD=ON
+          cmake --build CM7/build/LCD --parallel
+          cmake -S tests/dashboard -B build/test-dashboard -G Ninja \
+            -DLVGL_DIR="$PWD/CM7/build/LCD/_deps/xcan_lvgl-src"
+          cmake --build build/test-dashboard --parallel
+          ctest --test-dir build/test-dashboard --timeout 10 --output-on-failure
+
+      - name: Upload experimental LCD image with matching secondary core
+        if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: experimental-lcd-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            CM7/build/LCD/PCAN_STM32H745I_CM7.bin
+            CM4/build/Release/PCAN_STM32H745I_CM4.bin
+
       - name: Package Release firmware assets and checksums
         shell: bash
         run: |

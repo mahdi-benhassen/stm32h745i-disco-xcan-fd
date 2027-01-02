@@ -30,6 +30,9 @@
 #include "pcanpro_can.h"
 #include "pcanpro_protocol.h"
 #include "pcan_usb_device.h"
+#ifdef XCAN_DASHBOARD
+#include "dashboard.h"
+#endif
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -166,6 +169,9 @@ Error_Handler();
     pcan_usb_device_poll();
     pcan_protocol_poll();
     pcan_led_poll();
+#ifdef XCAN_DASHBOARD
+    dashboard_poll();
+#endif
   }
   /* USER CODE END 3 */
 }
@@ -256,6 +262,17 @@ void MPU_Config(void)
   MPU_InitStruct.IsBufferable = MPU_ACCESS_NOT_BUFFERABLE;
 
   HAL_MPU_ConfigRegion(&MPU_InitStruct);
+#ifdef XCAN_DASHBOARD
+  /* Region 0 denies speculative access to external memory. Override only
+   * the board's 16 MiB SDRAM window as normal non-cacheable, execute-never. */
+  MPU_InitStruct.Number = MPU_REGION_NUMBER1;
+  MPU_InitStruct.BaseAddress = 0xD0000000U;
+  MPU_InitStruct.Size = MPU_REGION_SIZE_16MB;
+  MPU_InitStruct.SubRegionDisable = 0U;
+  MPU_InitStruct.TypeExtField = MPU_TEX_LEVEL1;
+  MPU_InitStruct.AccessPermission = MPU_REGION_FULL_ACCESS;
+  HAL_MPU_ConfigRegion(&MPU_InitStruct);
+#endif
   /* Enables the MPU */
   HAL_MPU_Enable(MPU_PRIVILEGED_DEFAULT);
 

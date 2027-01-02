@@ -32,6 +32,9 @@ struct t_can_stats
   uint32_t rx_msgs;
   uint32_t rx_errs;
   uint32_t rx_ovfs;
+#ifdef XCAN_DASHBOARD
+  uint8_t status;
+#endif
 };
 
 struct t_can_bitrate

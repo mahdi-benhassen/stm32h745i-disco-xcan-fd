@@ -54,6 +54,43 @@ With ARM GCC on PATH, `python tests/check_mdk.py` checks the project structure
 and compiles each target's C sources with its own defines and include paths.
 Run the two MDK rebuilds to verify the assembler, scatter files and linker.
 
+## Optional LVGL dashboard (experimental, CM7 CMake only)
+
+The display is off by default. Standard firmware and Keil builds remain independent
+of LVGL. To enable the read-only monitor, use a separate build directory with
+ARM GCC 11 or newer, Ninja, CMake and an internet connection on first configure.
+
+```bash
+cmake -S CM7 -B CM7/build/LCD -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TOOLCHAIN_FILE="$PWD/gcc-arm-none-eabi.cmake" -DXCAN_DASHBOARD=ON
+cmake --build CM7/build/LCD --parallel
+```
+
+Pair this CM7 image with the normal CM4 build. Pull request and manual
+workflow runs package that pair separately in the `experimental-lcd` artifact. The screen shows the state of
+both channels, nominal and FD data rates, estimated load, frame totals,
+software errors and receive overflows. TX counts submissions to the controller.
+Load is the protocol's estimate over a 250 ms interval. A failed display probe
+leaves the transport running without the monitor.
+
+The [Discovery port](https://github.com/lvgl/lv_port_stm32h745i_disco/tree/f2a7044165bed57ff262d84a0a2b9328dc69c75b)
+supplies the ST display, I2C, touch identification and SDRAM drivers. This build
+uses [LVGL 8.3.11](https://github.com/lvgl/lvgl/tree/v8.3.11). The CMake file
+pins both archives by SHA-256. For offline builds set
+`FETCHCONTENT_SOURCE_DIR_XCAN_BOARD` and `FETCHCONTENT_SOURCE_DIR_XCAN_LVGL`
+to their extracted directories.
+
+PLL3 runs at 480 MHz with Q / 10 for USB and R / 50 for the 9.6 MHz LCD clock.
+PLL1Q remains at 80 MHz for CAN. The MPU maps 16 MiB of non-cacheable SDRAM.
+The RGB565 framebuffer begins at 0xD0000000, a 12-line draw buffer at
+0xD0080000 and a 48 KiB LVGL heap at 0xD0100000. There is no rendering in
+interrupt handlers. The foreground services USB and CAN between display tiles.
+
+Before enabling the feature in a release, compare the normal and LCD builds on
+the same board. Verify USB reconnects, both channels under load, bus-off and
+recovery, the full bitrate matrix below, frame loss and the 5 ms latency target.
+Check that the LCD updates and the host counters agree during sustained traffic.
+
 ## Flashing (Dual-Core)
 
 Both binaries **must** be programmed so `CM7` and `CM4` complete dual-core HSEM boot synchronization:

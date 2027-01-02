@@ -5,6 +5,9 @@
 #include "pcanpro_can.h"
 #include "pcanpro_protocol.h"
 #include "pcan_usb_device.h"
+#ifdef XCAN_DASHBOARD
+#include "dashboard.h"
+#endif
 #include "pcan_usbpro_fw.h"
 
 #define PLIN_EP_CMDOUT 0x04U
@@ -216,19 +219,32 @@ static struct usbd_interface can_interface = { .vendor_handler = vendor_request 
 static struct usbd_interface lin_interface;
 static struct usbd_endpoint endpoints[12];
 
-void usb_dc_low_level_init(uint8_t busid)
+static void configure_usb_clock(void)
 {
-  (void)busid;
   RCC_PeriphCLKInitTypeDef clocks = { 0 };
   clocks.PeriphClockSelection = RCC_PERIPHCLK_USB;
   clocks.PLL3.PLL3M = 5U;
   clocks.PLL3.PLL3N = 96U;
   clocks.PLL3.PLL3P = 2U;
   clocks.PLL3.PLL3Q = 10U;
+#ifdef XCAN_DASHBOARD
+  /* HSE 25 MHz / 5 x 96 = 480 MHz. Q feeds USB, R feeds LTDC. */
+  clocks.PeriphClockSelection |= RCC_PERIPHCLK_LTDC;
+  clocks.PLL3.PLL3R = 50U;
+#else
   clocks.PLL3.PLL3R = 10U;
+#endif
   clocks.PLL3.PLL3RGE = RCC_PLL3VCIRANGE_2;
   clocks.UsbClockSelection = RCC_USBCLKSOURCE_PLL3;
   if (HAL_RCCEx_PeriphCLKConfig(&clocks) != HAL_OK) Error_Handler();
+}
+
+void usb_dc_low_level_init(uint8_t busid)
+{
+  (void)busid;
+#ifndef XCAN_DASHBOARD
+  configure_usb_clock();
+#endif
   HAL_PWREx_EnableUSBVoltageDetector();
   __HAL_RCC_GPIOA_CLK_ENABLE();
   GPIO_InitTypeDef pins = { 0 };
@@ -249,6 +265,10 @@ void usb_dc_low_level_deinit(uint8_t busid)
 
 void pcan_usb_device_init(void)
 {
+#ifdef XCAN_DASHBOARD
+  configure_usb_clock();
+  dashboard_init();
+#endif
   usbd_desc_register(0U, &pcan_cherry_desc);
   usbd_add_interface(0U, &can_interface);
   usbd_add_interface(0U, &lin_interface);

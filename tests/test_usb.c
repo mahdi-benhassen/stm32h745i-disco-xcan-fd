@@ -11,6 +11,22 @@
 #include "pcanfd_usb_fw.h"
 #include "pcan_usbpro_fw.h"
 
+#ifdef XCAN_DASHBOARD
+#include "dashboard.h"
+static int clocks_ready;
+int check_lcd_clock(const RCC_PeriphCLKInitTypeDef *c)
+{
+  assert(c->PeriphClockSelection == (RCC_PERIPHCLK_USB | RCC_PERIPHCLK_LTDC));
+  assert(c->UsbClockSelection == RCC_USBCLKSOURCE_PLL3);
+  uint32_t vco = 25000000U / c->PLL3.PLL3M * c->PLL3.PLL3N;
+  assert(vco / c->PLL3.PLL3Q == 48000000U && vco / c->PLL3.PLL3R == 9600000U);
+  assert(!clocks_ready);
+  clocks_ready = 1;
+  return HAL_OK;
+}
+void dashboard_init(void) { assert(clocks_ready); }
+#endif
+
 USB_OTG_DeviceTypeDef mock_usb;
 static uint8_t *out[7];
 static uint8_t in[2048];
@@ -246,6 +262,13 @@ int main(void)
   pcan_usb_device_poll();
   pcan_usb_device_poll();
   assert(timings == 5 && starts == 1);
+#ifdef XCAN_DASHBOARD
+  struct dashboard_channel ch;
+  dashboard_channel_read(0, &ch);
+  assert(ch.active && !ch.invalid && ch.nominal_bps == 250000 && ch.data_bps == 10000000);
+  dashboard_channel_read(1, &ch);
+  assert(!ch.active && !ch.load_pct);
+#endif
   pcan_protocol_poll();
   usbd_event_ep_in_complete_handler(0, 0x82, in_len);
 
