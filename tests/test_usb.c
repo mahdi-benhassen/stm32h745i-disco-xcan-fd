@@ -61,7 +61,15 @@ int pcan_can_init_ex(int bus, uint32_t rate) { return 0; }
 void pcan_can_set_silent(int b, uint8_t mode) {}
 void pcan_can_set_iso_mode(int b, uint8_t mode) {}
 void pcan_can_set_20ab_mode(int b, uint8_t mode) {}
-int pcan_can_set_bus_active(int b, uint16_t on) { starts += on; return 0; }
+static unsigned active[CAN_BUS_TOTAL];
+static int fail_start = -1;
+static void (*report_status[CAN_BUS_TOTAL])(uint8_t, uint8_t);
+int pcan_can_set_bus_active(int b, uint16_t on)
+{
+  starts += on;
+  active[b] = on && b != fail_start;
+  return on && !active[b] ? -1 : 0;
+}
 void pcan_can_tx_abort(int b) {}
 uint32_t pcan_can_tx_free_slots(int b) { return can_free; }
 int pcan_can_set_nominal_timing(int b, uint32_t brp, uint32_t t1, uint32_t t2, uint32_t sjw)
@@ -80,12 +88,87 @@ int pcan_can_set_data_timing(int bus, uint32_t brp, uint32_t tseg1, uint32_t tse
 int pcan_can_write(int b, struct t_can_msg *m) { sent = *m; return 0; }
 void pcan_can_install_rx_callback(int b, int (*cb)(uint8_t, struct t_can_msg *)) { receive[b] = cb; }
 void pcan_can_install_tx_callback(int b, int (*cb)(uint8_t, struct t_can_msg *)) {}
-void pcan_can_install_status_callback(int b, void (*cb)(uint8_t, uint8_t)) {}
+void pcan_can_install_status_callback(int b, void (*cb)(uint8_t, uint8_t))
+{
+  report_status[b] = cb;
+}
 
 static void setup(uint8_t type, uint8_t req, uint16_t value, uint16_t len)
 {
   struct usb_setup_packet packet = { type, req, value, 0U, len };
   usbd_event_ep0_setup_complete_handler(0U, (uint8_t *)&packet);
+}
+
+static void expect_result(unsigned channel, uint16_t type, uint8_t flags)
+{
+  unsigned before = writes;
+  pcan_protocol_poll();
+  assert(writes == before + 1 && in_len == 20);
+  struct ucan_status_msg status;
+  memcpy(&status, in, sizeof(status));
+  assert(status.type == type && status.channel_p_w_b == (flags | channel));
+  usbd_event_ep_in_complete_handler(0, 0x82, in_len);
+}
+
+static void check_dual_start(void)
+{
+  /* At 80 MHz these bit periods include the fractional nominal rates. */
+  const uint32_t ns[] = {2000, 1000, 1250, 4000, 5000, 8000, 10000, 10500,
+                         12000, 20000, 21000, 25000, 30000, 50000, 100000, 200000};
+  const struct ucan_command stop = { .opcode_channel = UCAN_CMD_RESET_MODE };
+  const struct ucan_command start = { .opcode_channel = UCAN_CMD_NORMAL_MODE };
+  uint8_t ended[64] = {0};
+  memset(ended, 0xff, 8);
+  memcpy(ended + 8, &stop, 8); /* stale command after EOC must never run */
+  for (unsigned i = 0; i < sizeof(ns) / sizeof(ns[0]); ++i)
+  {
+    for (unsigned ch = 0; ch < 2; ++ch)
+    {
+      struct ucan_command reset = { .opcode_channel = UCAN_CMD_OPCODE_CHANNEL(ch, UCAN_CMD_RESET_MODE) };
+      struct ucan_timing_slow timing = {
+        UCAN_CMD_OPCODE_CHANNEL(ch, UCAN_CMD_TIMING_SLOW), 0, 1, 1, 12, ns[i] / 200U - 1U
+      };
+      /* 800k, 95.238k, 47.619k use 10 TQ instead of 16. */
+      if (ns[i] % 200U)
+      {
+        timing.tseg1 = 6;
+        timing.brp = ns[i] / 125U - 1U;
+      }
+      struct ucan_command normal = { .opcode_channel = UCAN_CMD_OPCODE_CHANNEL(ch, UCAN_CMD_NORMAL_MODE) };
+      send_out(1, &reset, 8);
+      send_out(1, &timing, 8);
+      send_out(1, ended, sizeof(ended));
+      send_out(1, &normal, 8); /* a new command without an intervening ZLP */
+      pcan_usb_device_poll();
+      assert(last_cycles == ns[i] * 80U / 1000U && active[ch]);
+      assert(ch == 0 || active[0]);
+      expect_result(ch, UCAN_MSG_STATUS, 0);
+    }
+  }
+
+  fail_start = 0;
+  send_out(1, &stop, 8);
+  send_out(1, &start, 8);
+  pcan_usb_device_poll();
+  assert(!active[0] && active[1]);
+  expect_result(0, UCAN_MSG_ERROR, UCAN_ERMSG_OTHER_ERROR << 4);
+  fail_start = -1;
+
+  const struct ucan_timing_slow invalid = { .opcode_channel = UCAN_CMD_TIMING_SLOW };
+  send_out(1, &invalid, 8);
+  send_out(1, &start, 8);
+  pcan_usb_device_poll();
+  assert(!active[0] && active[1]);
+  expect_result(0, UCAN_MSG_ERROR, UCAN_ERMSG_OTHER_ERROR << 4);
+
+  const struct ucan_timing_slow good = { UCAN_CMD_TIMING_SLOW, 0, 1, 1, 12, 9 };
+  send_out(1, &good, 8);
+  send_out(1, &start, 8);
+  pcan_usb_device_poll();
+  assert(active[0] && active[1] && last_cycles == 160);
+  expect_result(0, UCAN_MSG_STATUS, 0);
+  report_status[0](0, 8);
+  expect_result(0, UCAN_MSG_STATUS, 0x80);
 }
 
 int main(void)
@@ -205,12 +288,14 @@ int main(void)
   can_free = 127;
   pcan_usb_device_poll();
   assert(out[2]);
+  check_dual_start();
+  unsigned before_reset = timings;
   setup(0x80, 6, 0x700, 111); /* FS only, stall other-speed descriptor */
   assert(stalls > 0);
   send_out(1, &slow, 8);
   usbd_event_reset_handler(0);
   pcan_usb_device_poll();
-  assert(timings == 5);
-  puts("PASS: descriptors, vendor OTHER, CMDOUT/EOC, bus start, IN 40/64/ZLP, backpressure and reset");
+  assert(timings == before_reset);
+  puts("PASS: dual-channel startup at 16 rates, error reporting, descriptors, vendor OTHER, CMDOUT/EOC, bus start, IN 40/64/ZLP, backpressure and reset");
   return 0;
 }

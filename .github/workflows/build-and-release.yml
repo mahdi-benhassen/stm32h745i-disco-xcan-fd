@@ -39,6 +39,17 @@ jobs:
             Middlewares/Third_Party/CherryUSB/core/usbd_core.c -o /tmp/usbtest
           /tmp/usbtest
 
+      - name: Check STM32 CAN startup and confirmed transmit echoes
+        run: |
+          gcc -std=c11 -O1 -Wall -Wextra -Werror -Wno-unused-parameter \
+            -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast \
+            -DCORE_CM7 -DSTM32H745xx -DUSE_HAL_DRIVER -DUSE_PWR_DIRECT_SMPS_SUPPLY \
+            -ICM7/Core/Inc -ICM7/App/pcan -IDrivers/STM32H7xx_HAL_Driver/Inc \
+            -IDrivers/STM32H7xx_HAL_Driver/Inc/Legacy \
+            -IDrivers/CMSIS/Device/ST/STM32H7xx/Include -IDrivers/CMSIS/Include \
+            tests/test_fdcan.c CM7/App/pcan/pcanpro_can.c -o /tmp/fdcan
+          /tmp/fdcan
+
       - name: Install ARM GCC toolchain and Ninja
         run: |
           sudo apt-get update

@@ -307,7 +307,7 @@ static int pcan_protocol_tx_frame_cb(uint8_t channel, struct t_can_msg *pmsg)
 
   if ((pmsg->flags & MSG_FLAG_ECHO) != 0U)
   {
-    (void)pcan_protocol_rx_frame(channel, pmsg);
+    if (pcan_protocol_rx_frame(channel, pmsg) < 0) return -1;
   }
 
   if (pcan_device.can[channel].led_is_busy == 0U)
@@ -404,8 +404,7 @@ static int pcan_protocol_tx_frame(const struct ucan_tx_msg *pmsg, uint16_t msg_b
   msg.tx_delay_us = pcan_device.can[channel].pending_tx_delay_us;
   pcan_device.can[channel].pending_tx_delay_us = 0U;
 
-  (void)pcan_can_write(channel, &msg);
-  return 0;
+  return pcan_can_write(channel, &msg);
 }
 
 static void pcan_protocol_send_status(uint8_t channel, uint8_t status)
@@ -420,6 +419,15 @@ static void pcan_protocol_send_status(uint8_t channel, uint8_t status)
   ps->unused[0] = 0U;
   ps->unused[1] = 0U;
   ps->unused[2] = 0U;
+}
+
+/* A local timing rejection or HAL failure is not a hardware bus-off.
+ * Only the controller status callback can assert UCAN_STMSG_BUSOFF. */
+static void pcan_protocol_start_error(uint8_t channel)
+{
+  struct ucan_error_msg *error = pcan_data_alloc_buffer(UCAN_MSG_ERROR, sizeof(*error));
+  if (error != NULL)
+    error->channel_type_d = (uint8_t)(channel | (UCAN_ERMSG_OTHER_ERROR << 4));
 }
 
 static int pcan_protocol_set_baudrate(uint8_t channel, const struct t_can_bitrate *pbitrate,
@@ -488,7 +496,10 @@ static void pcan_protocol_process_cmd(const uint8_t *ptr, uint16_t size)
           pcan_device.can[channel].silient = silent;
           int rc = pcan_can_set_bus_active(channel, invalid ? 0U : 1U);
           pcan_device.can[channel].bus_active = (!invalid && rc == 0);
-          pcan_protocol_send_status(channel, pcan_device.can[channel].bus_active ? 0U : 0x08U);
+          if (pcan_device.can[channel].bus_active)
+            pcan_protocol_send_status(channel, 0U);
+          else
+            pcan_protocol_start_error(channel);
         }
         break;
 
@@ -697,9 +708,14 @@ void pcan_protocol_process_data(uint8_t ep, uint8_t *ptr, uint16_t size)
 
   if (ep == PCAN_USB_EP_CMDOUT)
   {
-    /* Commands are 8 bytes, so none straddle a 64-byte FS packet.
-     * Execute each packet immediately. Ignore padding after EOC until
-     * a short packet (including a ZLP) or the 512-byte collection limit. */
+    /* A padded 512-byte list consists only of full packets. After EOC
+     * a short packet can already be the NEXT list, even without a ZLP.
+     * Reset before decoding it so a START on either channel is not lost. */
+    if (cmd_ended && size < PCAN_FS_MAX_BULK_PACKET_SIZE)
+    {
+      cmd_bytes = 0U;
+      cmd_ended = 0U;
+    }
     if (!cmd_ended && size <= PCAN_CMD_PACKET_SIZE - cmd_bytes &&
         (size % sizeof(struct ucan_command)) == 0U)
       pcan_protocol_process_cmd(ptr, size);

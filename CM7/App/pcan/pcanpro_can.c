@@ -6,6 +6,18 @@
 
 #define CAN_TX_FIFO_SIZE  (128U)
 #define CAN_RX_POLL_BATCH (16U)
+#define CAN_TX_HW_SLOTS   (32U)
+#define TX_INDEX(n)       ((n) & (CAN_TX_FIFO_SIZE - 1U))
+
+/* Per-controller snapshots for a debugger. Only the foreground reads the
+ * hardware error registers, since a second read can clear latched errors. */
+struct t_can_diagnostics
+{
+  uint32_t start_failures, hal_error, cccr, nbtp, dbtp;
+  uint32_t last_error, data_last_error, tx_error_count, rx_error_count;
+  uint32_t pending, transmitted;
+};
+volatile struct t_can_diagnostics pcan_diagnostics[CAN_BUS_TOTAL];
 
 struct t_can_dev
 {
@@ -20,7 +32,10 @@ struct t_can_dev
 
   struct t_can_msg tx_fifo[CAN_TX_FIFO_SIZE];
   volatile uint32_t tx_head;
+  /* [tail, submit) waits for hardware completion, [submit, head) for space. */
   volatile uint32_t tx_tail;
+  uint32_t tx_submit;
+  uint32_t tx_buffer[CAN_TX_HW_SLOTS];
   uint64_t last_tx_us;
   uint8_t  last_status;
   uint8_t  silent_mode;
@@ -159,28 +174,23 @@ static int pcan_can_reinit(int bus)
     return -1;
   }
 
-  if (p_dev->iso_mode != 0U)
+  if (hfdcan->Init.FrameFormat == FDCAN_FRAME_FD_BRS)
   {
-    (void)HAL_FDCAN_EnableISOMode(hfdcan);
-  }
-  else
-  {
-    (void)HAL_FDCAN_DisableISOMode(hfdcan);
+    HAL_StatusTypeDef iso = p_dev->iso_mode ? HAL_FDCAN_EnableISOMode(hfdcan)
+                                            : HAL_FDCAN_DisableISOMode(hfdcan);
+    if (iso != HAL_OK) return -1;
   }
 
-  if ((hfdcan->Init.FrameFormat == FDCAN_FRAME_FD_BRS) && (hfdcan->Init.DataPrescaler <= 2U))
+  if (hfdcan->Init.FrameFormat == FDCAN_FRAME_FD_BRS && hfdcan->Init.DataPrescaler <= 2U)
   {
     uint32_t tdco = hfdcan->Init.DataPrescaler * hfdcan->Init.DataTimeSeg1;
-    if (tdco > 0x7FU)
-    {
-      tdco = 0x7FU;
-    }
-    (void)HAL_FDCAN_ConfigTxDelayCompensation(hfdcan, tdco, 0U);
-    (void)HAL_FDCAN_EnableTxDelayCompensation(hfdcan);
+    if (tdco > 0x7FU) tdco = 0x7FU;
+    if (HAL_FDCAN_ConfigTxDelayCompensation(hfdcan, tdco, 0U) != HAL_OK ||
+        HAL_FDCAN_EnableTxDelayCompensation(hfdcan) != HAL_OK) return -1;
   }
-  else
+  else if (HAL_FDCAN_DisableTxDelayCompensation(hfdcan) != HAL_OK)
   {
-    (void)HAL_FDCAN_DisableTxDelayCompensation(hfdcan);
+    return -1;
   }
 
   if (p_dev->bus_active != 0U)
@@ -369,37 +379,46 @@ static int can_send_hw(struct t_can_dev *p_dev, const struct t_can_msg *p_msg)
 
 static void pcan_can_flush_tx(int bus)
 {
-  struct t_can_dev *p_dev = &can_dev_array[bus];
-
-  while (p_dev->tx_head != p_dev->tx_tail)
+  struct t_can_dev *dev = &can_dev_array[bus];
+  FDCAN_HandleTypeDef *can = dev->hfdcan;
+  /* HAL submission only sets TXBAR. Retain the original frame and its
+   * USB tag until TXBTO confirms transmission or TXBCF confirms cancellation. */
+  while (dev->tx_tail != dev->tx_submit)
   {
-    struct t_can_msg *p_msg = &p_dev->tx_fifo[p_dev->tx_tail];
-    if ((p_msg->tx_delay_us != 0U) && (p_dev->last_tx_us != 0U))
+    uint32_t *slot = &dev->tx_buffer[dev->tx_tail % CAN_TX_HW_SLOTS];
+    struct t_can_msg *msg = &dev->tx_fifo[dev->tx_tail];
+    if (*slot)
     {
-      uint64_t now_us = pcan_timestamp_us64();
-      if ((now_us - p_dev->last_tx_us) < (uint64_t)p_msg->tx_delay_us)
+      if ((can->Instance->TXBRP & *slot) != 0U) break;
+      if ((can->Instance->TXBTO & *slot) == 0U)
       {
-        break;
+        if ((can->Instance->TXBCF & *slot) == 0U) break;
+        ++dev->tx_errs;
+        dev->tx_tail = TX_INDEX(dev->tx_tail + 1U);
+        continue;
       }
+      ++dev->tx_msgs;
+      msg->timestamp64 = pcan_timestamp_us64();
+      msg->timestamp = (uint32_t)msg->timestamp64;
+      *slot = 0U; /* retain the completion time if USB backpressure delays echo */
     }
+    if (dev->tx_isr && dev->tx_isr((uint8_t)bus, msg) < 0) break;
+    dev->tx_tail = TX_INDEX(dev->tx_tail + 1U);
+  }
 
-    if (can_send_hw(p_dev, p_msg) < 0)
-    {
-      break;
-    }
-
-    uint64_t ts64 = pcan_timestamp_us64();
-    p_dev->last_tx_us = ts64;
-    p_msg->timestamp64 = ts64;
-    p_msg->timestamp = (uint32_t)ts64;
-
-    ++p_dev->tx_msgs;
-    if (p_dev->tx_isr != NULL)
-    {
-      (void)p_dev->tx_isr((uint8_t)bus, p_msg);
-    }
-
-    p_dev->tx_tail = (p_dev->tx_tail + 1U) & (CAN_TX_FIFO_SIZE - 1U);
+  /* FIFO mode allocates slots in order. Never let a reused slot overwrite
+   * the completion bit of a frame that has not been retired yet. */
+  while (dev->tx_submit != dev->tx_head &&
+         TX_INDEX(dev->tx_submit - dev->tx_tail) < can->Init.TxFifoQueueElmtsNbr)
+  {
+    struct t_can_msg *msg = &dev->tx_fifo[dev->tx_submit];
+    if (msg->tx_delay_us && dev->last_tx_us &&
+        pcan_timestamp_us64() - dev->last_tx_us < msg->tx_delay_us) break;
+    if (can_send_hw(dev, msg) < 0) break;
+    dev->tx_buffer[dev->tx_submit % CAN_TX_HW_SLOTS] =
+        HAL_FDCAN_GetLatestTxFifoQRequestBuffer(can);
+    dev->last_tx_us = pcan_timestamp_us64();
+    dev->tx_submit = TX_INDEX(dev->tx_submit + 1U);
   }
 }
 
@@ -425,6 +444,7 @@ int pcan_can_write(int bus, struct t_can_msg *p_msg)
   }
 
   struct t_can_dev *p_dev = &can_dev_array[bus];
+  if (!p_dev->bus_active || p_dev->silent_mode) return -1;
   uint32_t tx_head_next = (p_dev->tx_head + 1U) & (CAN_TX_FIFO_SIZE - 1U);
 
   if (tx_head_next == p_dev->tx_tail)
@@ -506,6 +526,7 @@ int pcan_can_init_ex(int bus, uint32_t bitrate)
   p_dev->force_20ab = 0U;
   p_dev->tx_head = 0U;
   p_dev->tx_tail = 0U;
+  p_dev->tx_submit = 0U;
   p_dev->last_tx_us = 0U;
   p_dev->last_status = 0U;
 
@@ -557,6 +578,7 @@ void pcan_can_tx_abort(int bus)
 
   struct t_can_dev *p_dev = &can_dev_array[bus];
   p_dev->tx_tail = p_dev->tx_head;
+  p_dev->tx_submit = p_dev->tx_head;
   p_dev->last_tx_us = 0U;
 
   if ((p_dev->hfdcan != NULL) && (p_dev->hfdcan->State == HAL_FDCAN_STATE_BUSY))
@@ -582,12 +604,22 @@ int pcan_can_set_bus_active(int bus, uint16_t mode)
         HAL_FDCAN_Stop(p_dev->hfdcan) != HAL_OK) return -1;
     return 0;
   }
-  if (pcan_can_reinit(bus) < 0)
+  int rc = pcan_can_reinit(bus);
+  volatile struct t_can_diagnostics *diag = &pcan_diagnostics[bus];
+  FDCAN_HandleTypeDef *can = p_dev->hfdcan;
+  if (can != NULL)
   {
-    p_dev->bus_active = 0U;
-    return -1;
+    diag->hal_error = can->ErrorCode;
+    diag->cccr = can->Instance->CCCR;
+    diag->nbtp = can->Instance->NBTP;
+    diag->dbtp = can->Instance->DBTP;
   }
-  return 0;
+  if (rc < 0)
+  {
+    ++diag->start_failures;
+    p_dev->bus_active = 0U;
+  }
+  return rc;
 }
 
 int pcan_can_set_nominal_timing(int bus, uint32_t brp, uint32_t tseg1, uint32_t tseg2, uint32_t sjw)
@@ -750,7 +782,7 @@ void pcan_can_poll(void)
   for (int i = 0; i < CAN_BUS_TOTAL; i++)
   {
     struct t_can_dev *p_dev = &can_dev_array[i];
-    if ((p_dev->hfdcan == NULL) || (p_dev->hfdcan->State != HAL_FDCAN_STATE_BUSY))
+    if (!p_dev->bus_active || !p_dev->hfdcan || p_dev->hfdcan->State != HAL_FDCAN_STATE_BUSY)
     {
       continue;
     }
@@ -775,6 +807,19 @@ void pcan_can_poll(void)
       {
         continue;
       }
+
+      volatile struct t_can_diagnostics *diag = &pcan_diagnostics[i];
+      FDCAN_ErrorCountersTypeDef counters;
+      if (HAL_FDCAN_GetErrorCounters(p_dev->hfdcan, &counters) == HAL_OK)
+      {
+        diag->tx_error_count = counters.TxErrorCnt;
+        diag->rx_error_count = counters.RxErrorCnt;
+      }
+      diag->last_error = psr.LastErrorCode;
+      diag->data_last_error = psr.DataLastErrorCode;
+      diag->cccr = p_dev->hfdcan->Instance->CCCR;
+      diag->pending = p_dev->hfdcan->Instance->TXBRP;
+      diag->transmitted = p_dev->hfdcan->Instance->TXBTO;
 
       /* Bits aligned to upper nibble of ucan_status_msg.channel_p_w_b (P=0x02, W=0x04, BO=0x08). */
       uint8_t status = 0U;
